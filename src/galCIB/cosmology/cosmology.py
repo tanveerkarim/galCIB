@@ -11,22 +11,40 @@ from astropy import units as u
 import astropy.cosmology.units as cu 
 
 class Cosmology:
-    def __init__(self, zs, ks, Mh, 
-                 colossus_cosmo_name = 'planck18',
+    def __init__(self, zs, ks, Mh,
+                 colossus_cosmo_name = None,
+                 astropy_cosmo = None,
+                 sigma8 = 0.8102,
+                 ns = 0.9665,
                  use_little_h = False):
         
         """
         Returns Cosmology Class with user-defined choices.
         
+        Defaults to Astropy Planck18 (sigma8=0.8102, ns=0.9665, Table 2 Col. 6
+        of Planck 2018) converted into Colossus via `cc.fromAstropy`. Pass either
+        `astropy_cosmo` (any astropy Cosmology object) or `colossus_cosmo_name`
+        (e.g. 'planck18') to override.
+
         Args:
             zs : redshift range
             ks : k range 
             Mh : Halo mass range
-            colossus_cosmo_name : str referring to built-in colossus cosmology
+            colossus_cosmo_name : optional str referring to built-in colossus cosmology
+            astropy_cosmo : optional astropy.cosmology.Cosmology instance
+            sigma8 : float, sigma8 used when building from astropy_cosmo (default 0.8102)
+            ns : float, spectral index n_s used when building from astropy_cosmo (default 0.9665)
             use_little_h : bool, True if using little h convention
         """
-        
+        if colossus_cosmo_name is not None and astropy_cosmo is not None:
+            raise ValueError(
+                "Specify at most one of `colossus_cosmo_name` or `astropy_cosmo`."
+            )
+
         self.cosmo_name = colossus_cosmo_name
+        self.astropy_cosmo = astropy_cosmo
+        self.sigma8 = sigma8
+        self.ns = ns
         self.z = zs
         self.k = ks
         self.Mh = Mh
@@ -64,7 +82,18 @@ class Cosmology:
         from colossus. 
         """
         
-        cosmo = cc.setCosmology(self.cosmo_name)
+        if self.cosmo_name is not None:
+            cosmo = cc.setCosmology(self.cosmo_name)
+        else:
+            if self.astropy_cosmo is None:
+                from astropy.cosmology import Planck18
+                astro = Planck18
+            else:
+                astro = self.astropy_cosmo
+            cname = getattr(astro, "name", None) or "astropy_custom"
+            cosmo = cc.fromAstropy(
+                astro, self.sigma8, self.ns, cosmo_name=f"astropy_{cname}"
+            )
         
         pk_grid = np.zeros((len(self.k),len(self.z)))
         hmf_grid = np.zeros((len(self.Mh),len(self.z)))

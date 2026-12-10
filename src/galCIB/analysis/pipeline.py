@@ -1,19 +1,21 @@
-#from galCIB.galaxy import get_hod_model
 from scipy.integrate import simpson
-import numpy as np 
+import numpy as np
 
-from .utils import bin_mat
 
 class AnalysisModel:
-    def __init__(self, survey, pk3d, bin_cl=False, limber_offset=0.5):
+    def __init__(self, survey, pk3d, bin_cl=False, limber_offset=0.5,
+                 color_correct_shot_noise=True):
         """
         Initializes the model with fixed cosmology and survey properties.
 
         Args:
-            cosmology: Cosmology object (with Mh, z, k, P_lin, etc.)
             survey: Survey object (with z, pz, compute_Wg, etc.)
-            hod_name: Name of the default HOD model to use
-            profile_type: e.g., "nfw" or "mixed"
+            pk3d: PkBuilder object
+            bin_cl: bool, whether to bin C_ell
+            limber_offset: float, k = (ell + limber_offset)/chi (0.5 default, 0.0 for DopplerCIB)
+            color_correct_shot_noise: bool, if True (default, Maniyar+21 A&A 2021 p. 9)
+                apply color corrections after adding shot noise; if False, apply
+                color corrections only to the clustering signal (DopplerCIB convention).
         """
         
         self.survey = survey
@@ -23,6 +25,7 @@ class AnalysisModel:
         # Limber wavenumber k = (ell + limber_offset)/chi. 0.5 is the extended
         # Limber default; set 0.0 to reproduce DopplerCIB, which uses k = ell/chi.
         self.limber_offset = limber_offset
+        self.color_correct_shot_noise = color_correct_shot_noise
         
         self.geom_factor = self.cosmo.geom_factor
         self.Wg = survey.Wg
@@ -168,12 +171,15 @@ class AnalysisModel:
         
         CII = self.compute_cl(pII_int, self.Wcib, self.Wcib)
         
-        # apply color correction
-        CgI_tot= CgI_tot * self.cc_gI
-        CII = CII * self.cc_II
-        
-        # apply shot-noise 
-        CgI_tot = CgI_tot + theta_sn_gI[:,None]
-        CII = CII + theta_sn_II[:,None]
-        
+        if self.color_correct_shot_noise:
+            # Maniyar+21 (A&A 2021, 645, A40, p. 9 para 1): shot-noise values
+            # must be multiplied by the color corrections to obtain them in the
+            # nu * I_nu = const convention.
+            CgI_tot = (CgI_tot + theta_sn_gI[:, None]) * self.cc_gI
+            CII = (CII + theta_sn_II[:, None]) * self.cc_II
+        else:
+            # DopplerCIB convention: color-correct clustering terms only.
+            CgI_tot = CgI_tot * self.cc_gI + theta_sn_gI[:, None]
+            CII = CII * self.cc_II + theta_sn_II[:, None]
+
         return Cgg_tot, CgI_tot, CII 

@@ -2,8 +2,12 @@ data/*
 !data/minimal/
 .DS_Store
 *.pyc
-__pycache__/*
-*/.ipynb_checkpoints/*
-cib.nosync.code-workspace
-
+__pycache__/
+**/__pycache__/
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+*.code-workspace
+.venv/
+.pytest_cache/
+*.egg-info/
 *~
