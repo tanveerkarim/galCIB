@@ -73,9 +73,13 @@ def precompute_interp1d(x_src: Array, x_dst: Array) -> Interp1DWeights:
     if xs.shape[0] < 2:
         raise ValueError(f"x_src must have at least 2 points, got {xs.shape[0]}")
     try:
+        all_finite = bool(jnp.all(jnp.isfinite(xs)))
         strictly_inc = bool(jnp.all(jnp.diff(xs) > 0.0))
     except jax.errors.TracerBoolConversionError:
+        all_finite = True
         strictly_inc = True
+    if not all_finite:
+        raise ValueError("x_src must contain only finite coordinates.")
     if not strictly_inc:
         raise ValueError("x_src must be strictly increasing.")
 
@@ -90,7 +94,11 @@ def precompute_interp1d(x_src: Array, x_dst: Array) -> Interp1DWeights:
 
     x0 = xs[idx_lo]
     x1 = xs[idx_hi]
-    weight = (xd_clamped - x0) / (x1 - x0)
+    dx = x1 - x0
+    # Scale only at extreme exponent boundaries: 0.5 prevents x1 - x0 overflow
+    # near DBL_MAX ([-1e308, 1e308]), while 1e200 avoids subnormal FTZ near DBL_MIN.
+    scale = jnp.where(~jnp.isfinite(dx), 0.5, jnp.where(dx < 1e-200, 1e200, 1.0))
+    weight = (xd_clamped * scale - x0 * scale) / (x1 * scale - x0 * scale)
     return Interp1DWeights(
         idx_lo=idx_lo,
         idx_hi=idx_hi,
@@ -145,9 +153,12 @@ def apply_interp1d(
 
     # Convex blend preserves exact endpoints (w=0, w=1) and non-negativity
     # for high-dynamic-range power spectra and halo mass functions.
-    out = (1.0 - w) * y_lo + w * y_hi
+    # Exact-knot guards avoid 0 * inf = nan if an unused adjacent knot is non-finite.
+    blend = (1.0 - w) * y_lo + w * y_hi
+    out = jnp.where(w == 0.0, y_lo, jnp.where(w == 1.0, y_hi, blend))
     if fill_zero:
-        mask = weights.in_bounds.reshape(w_shape)
+        # Preserve NaN targets (matching np.interp/jnp.interp) while zeroing finite OOB.
+        mask = weights.in_bounds.reshape(w_shape) | jnp.isnan(w)
         out = jnp.where(mask, out, jnp.zeros((), dtype=y.dtype))
     assert out.ndim == y.ndim - 1 + n_target
     return out

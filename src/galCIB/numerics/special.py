@@ -150,10 +150,12 @@ def lambertw0(x: Array) -> Array:
     """
     x_arr = jnp.asarray(x, dtype=jnp.float64)
     neg_inv_e = -math.exp(-1.0)
+    is_posinf = jnp.isposinf(x_arr)
     in_domain = x_arr >= neg_inv_e
+    finite_in_domain = in_domain & jnp.isfinite(x_arr)
 
-    # Safe argument inside the square root / log branches.
-    x_safe = jnp.where(in_domain, x_arr, 0.0)
+    # Safe finite argument inside the square root / log / Halley branches.
+    x_safe = jnp.where(finite_in_domain, x_arr, 0.0)
     p = jnp.sqrt(jnp.maximum(2.0 * (math.e * x_safe + 1.0), 0.0))
     w_neg = -1.0 + p - (1.0 / 3.0) * p * p + (11.0 / 72.0) * p * p * p
 
@@ -165,18 +167,30 @@ def lambertw0(x: Array) -> Array:
     w = jnp.where(x_safe < 0.0, w_neg, w_pos)
 
     # 6 unrolled Halley iterations (cubic convergence -> float64 machine precision).
+    # Use unscaled residual f = w*exp(w) - x for w < 500 (preserves tightest
+    # precision near the x = -1/e branch point) and exp(-w)-scaled residual
+    # r = w - x*exp(-w) for w >= 500 (avoids float64 overflow up to DBL_MAX).
     for _ in range(6):
-        ew = jnp.exp(w)
-        f = w * ew - x_safe
+        is_huge = w >= 500.0
+        w_std = jnp.where(is_huge, 0.0, w)
         wp1 = w + 1.0
         # Guard wp1 == 0 at exact branch point x = -1/e (where w = -1, f = 0).
         wp1_safe = jnp.where(wp1 == 0.0, 1.0, wp1)
-        denom = ew * wp1 - (w + 2.0) * f / (2.0 * wp1_safe)
+
+        ew = jnp.exp(w_std)
+        f_std = w_std * ew - x_safe
+        denom_std = ew * wp1 - (w_std + 2.0) * f_std / (2.0 * wp1_safe)
+
+        r_huge = w - x_safe * jnp.exp(-w)
+        denom_huge = wp1 - (w + 2.0) * r_huge / (2.0 * wp1_safe)
+
+        num = jnp.where(is_huge, r_huge, f_std)
+        denom = jnp.where(is_huge, denom_huge, denom_std)
         denom_safe = jnp.where(denom == 0.0, 1.0, denom)
-        step = jnp.where(wp1 == 0.0, 0.0, f / denom_safe)
+        step = jnp.where(wp1 == 0.0, 0.0, num / denom_safe)
         w = w - step
 
-    return jnp.where(in_domain, w, jnp.nan)
+    return jnp.where(is_posinf, jnp.inf, jnp.where(finite_in_domain, w, jnp.nan))
 
 
 @lambertw0.defjvp
@@ -189,8 +203,8 @@ def _lambertw0_jvp(
     x_dot_arr = jnp.asarray(x_dot, dtype=jnp.float64)
     w = lambertw0(x_arr)
     # Exact implicit derivative: dW_0/dx = exp(-W_0) / (1 + W_0).
-    # Since W_0(1e308) ~= 702.6 < 709.78, exp(-w) never underflows in float64,
-    # avoids 0/0 at x=0, and stays exact to ~1e-15 under higher-order AD (jax.hessian).
+    # Stays in normal float64 range up to x ~ 4e307 (avoids 0/0 at x=0 and
+    # remains exact to ~1e-15 under higher-order AD / jax.hessian).
     dw_dx = jnp.exp(-w) / (1.0 + w)
     return w, dw_dx * x_dot_arr
 
@@ -214,8 +228,9 @@ def sici(x: Array) -> tuple[Array, Array]:
         Tuple ``(si, ci)`` of arrays matching the shape of ``x``.
     """
     x_arr = jnp.asarray(x, dtype=jnp.float64)
-    positive = x_arr > 0.0
-    x_pos = jnp.where(positive, x_arr, 1.0)
+    is_posinf = jnp.isposinf(x_arr)
+    positive_finite = (x_arr > 0.0) & jnp.isfinite(x_arr)
+    x_pos = jnp.where(positive_finite, x_arr, 1.0)
 
     # Branch 1: 0 < x <= 4 (Taylor series via Horner)
     is_small = x_pos <= 4.0
@@ -254,10 +269,18 @@ def sici(x: Array) -> tuple[Array, Array]:
     si = jnp.where(is_small, si_small, si_large)
     ci = jnp.where(is_small, ci_small, ci_large)
 
-    # At x == 0: Si(0) = 0, Ci(0) = -inf; for x < 0: domain is x > 0 so return NaN.
+    # Exact limits: x == 0 -> (0, -inf); x == +inf -> (pi/2, 0); x < 0 or NaN -> (NaN, NaN).
     is_zero = x_arr == 0.0
-    si = jnp.where(positive, si, jnp.where(is_zero, 0.0, jnp.nan))
-    ci = jnp.where(positive, ci, jnp.where(is_zero, -jnp.inf, jnp.nan))
+    si = jnp.where(
+        positive_finite,
+        si,
+        jnp.where(is_posinf, 0.5 * math.pi, jnp.where(is_zero, 0.0, jnp.nan)),
+    )
+    ci = jnp.where(
+        positive_finite,
+        ci,
+        jnp.where(is_posinf, 0.0, jnp.where(is_zero, -jnp.inf, jnp.nan)),
+    )
     return si, ci
 
 
@@ -270,10 +293,47 @@ def _sici_jvp(
     x_arr = jnp.asarray(x, dtype=jnp.float64)
     x_dot_arr = jnp.asarray(x_dot, dtype=jnp.float64)
     si, ci = sici(x_arr)
-    # Exact analytic derivatives: dSi/dx = sin(x)/x = sinc(x/pi), dCi/dx = cos(x)/x.
-    # For x < 0, both primals and tangents return NaN (domain is x > 0).
-    # Callers differentiating through sici must guard q > 0 with double-where.
-    dsi_dx = jnp.where(x_arr >= 0.0, jnp.sinc(x_arr / math.pi), jnp.nan)
-    x_safe = jnp.where(x_arr > 0.0, x_arr, 1.0)
-    dci_dx = jnp.where(x_arr > 0.0, jnp.cos(x_safe) / x_safe, jnp.nan)
+    # Exact analytic derivatives: dSi/dx = sin(x)/x, dCi/dx = cos(x)/x.
+    # Avoid jnp.sinc(x / pi) (pi round-trip phase error at large x). Use a
+    # 7-term Taylor series for |x| < 0.25 (truncation < 3e-21, eliminates
+    # higher-order AD cancellation in Si''/Si''' near 1e-3..1e-1) and direct
+    # sin(x)/x for x >= 0.25. Exact limit at +inf is (0.0, 0.0).
+    is_posinf = jnp.isposinf(x_arr)
+    is_near_zero = (x_arr >= 0.0) & (x_arr < 0.25)
+    x_small = jnp.where(is_near_zero, x_arr, 0.0)
+    x2 = x_small * x_small
+    dsi_small = 1.0 + x2 * (
+        -1.0 / 6.0
+        + x2
+        * (
+            1.0 / 120.0
+            + x2
+            * (
+                -1.0 / 5040.0
+                + x2
+                * (
+                    1.0 / 362880.0
+                    + x2 * (-1.0 / 39916800.0 + x2 * (1.0 / 6227020800.0))
+                )
+            )
+        )
+    )
+    is_pos_finite = (x_arr > 0.0) & jnp.isfinite(x_arr)
+    x_nonzero = jnp.where(is_pos_finite & ~is_near_zero, x_arr, 1.0)
+    dsi_large = jnp.sin(x_nonzero) / x_nonzero
+    dsi_dx = jnp.where(
+        is_posinf,
+        0.0,
+        jnp.where(
+            x_arr >= 0.0,
+            jnp.where(is_near_zero, dsi_small, dsi_large),
+            jnp.nan,
+        ),
+    )
+    x_safe = jnp.where(is_pos_finite, x_arr, 1.0)
+    dci_dx = jnp.where(
+        is_posinf,
+        0.0,
+        jnp.where(is_pos_finite, jnp.cos(x_safe) / x_safe, jnp.nan),
+    )
     return (si, ci), (dsi_dx * x_dot_arr, dci_dx * x_dot_arr)

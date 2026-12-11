@@ -24,12 +24,14 @@ def _basic_simpson_weights(x: Array, start: int, stop: int) -> Array:
     h0 = h[0::2]
     h1 = h[1::2]
     hsum = h0 + h1
-    hprod = h0 * h1
-    h0divh1 = h0 / h1
+    r = h0 / h1
 
-    w = w.at[start : stop - 2 : 2].add(hsum / 6.0 * (2.0 - 1.0 / h0divh1))
-    w = w.at[start + 1 : stop - 1 : 2].add(hsum / 6.0 * (hsum * hsum / hprod))
-    w = w.at[start + 2 : stop : 2].add(hsum / 6.0 * (2.0 - h0divh1))
+    # Scale-invariant ratio form avoids h0*h1 / hsum**2 overflow/underflow
+    # across the entire float64 exponent range (1e-300 .. 1e300):
+    #   (h0 + h1)^2 / (h0 * h1) == r + 2 + 1/r.
+    w = w.at[start : stop - 2 : 2].add(hsum / 6.0 * (2.0 - 1.0 / r))
+    w = w.at[start + 1 : stop - 1 : 2].add(hsum / 6.0 * (r + 2.0 + 1.0 / r))
+    w = w.at[start + 2 : stop : 2].add(hsum / 6.0 * (2.0 - r))
     return w
 
 
@@ -61,9 +63,13 @@ def simpson_weights(x: Array) -> Array:
 
     diffs = jnp.diff(x_arr)
     try:
+        all_finite = bool(jnp.all(jnp.isfinite(x_arr)))
         strictly_monotone = bool(jnp.all(diffs > 0.0) | jnp.all(diffs < 0.0))
     except jax.errors.TracerBoolConversionError:
+        all_finite = True
         strictly_monotone = True
+    if not all_finite:
+        raise ValueError("x must contain only finite grid coordinates.")
     if not strictly_monotone:
         raise ValueError(
             "x must be strictly monotonic (no duplicate or sign-reversing spacings)."
@@ -77,12 +83,14 @@ def simpson_weights(x: Array) -> Array:
         return _basic_simpson_weights(x_arr, 0, n)
 
     # Even N >= 4: composite Simpson on x[:N-1] + Cartwright parabolic last panel.
+    # Written in terms of r = h1 / h0 to avoid h1**3 / h0*h1 overflow/underflow.
     w = _basic_simpson_weights(x_arr, 0, n - 1)
     h1 = x_arr[-1] - x_arr[-2]
     h0 = x_arr[-2] - x_arr[-3]
-    alpha = (2.0 * h1 * h1 + 3.0 * h0 * h1) / (6.0 * (h0 + h1))
-    beta = (h1 * h1 + 3.0 * h0 * h1) / (6.0 * h0)
-    eta = (h1 * h1 * h1) / (6.0 * h0 * (h0 + h1))
+    r = h1 / h0
+    alpha = (h1 / 6.0) * (2.0 * r + 3.0) / (r + 1.0)
+    beta = (h1 / 6.0) * (r + 3.0)
+    eta = (h1 / 6.0) * (r * r) / (r + 1.0)
 
     w = w.at[-1].add(alpha)
     w = w.at[-2].add(beta)
@@ -103,15 +111,20 @@ def simpson_integrate(y: Array, weights: Array, axis: int = -1) -> Array:
         Array with ``axis`` contracted out.
     """
     y_raw = jnp.asarray(y)
+    if y_raw.ndim < 1:
+        raise ValueError(f"y must be at least 1D, got shape {y_raw.shape}.")
+    if not (-y_raw.ndim <= axis < y_raw.ndim):
+        raise ValueError(f"axis {axis} is out of bounds for y with ndim={y_raw.ndim}.")
+    axis_norm = axis % y_raw.ndim
     w_raw = jnp.asarray(weights)
     dtype = jnp.result_type(y_raw.dtype, w_raw.dtype)
     y_arr = y_raw.astype(dtype)
     w_arr = w_raw.astype(dtype)
     if w_arr.ndim != 1:
         raise ValueError(f"weights must be 1D, got shape {w_arr.shape}")
-    if y_arr.shape[axis] != w_arr.shape[0]:
+    if y_arr.shape[axis_norm] != w_arr.shape[0]:
         raise ValueError(
-            f"Axis {axis} length ({y_arr.shape[axis]}) does not match "
+            f"Axis {axis} length ({y_arr.shape[axis_norm]}) does not match "
             f"weights length ({w_arr.shape[0]})."
         )
-    return jnp.tensordot(y_arr, w_arr, axes=([axis], [0]))
+    return jnp.tensordot(y_arr, w_arr, axes=([axis_norm], [0]))
