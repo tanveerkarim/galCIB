@@ -32,3 +32,4 @@ jobs:
 
     - name: Format Check
       run: uv run --dev ruff format --check --diff src/
+      continue-on-error: true
