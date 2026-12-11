@@ -9,6 +9,12 @@ from .powerspectra import PkBuilder
 from .analysis import AnalysisModel
 from .numerics import enable_x64
 from .params import ModelRegistry, ModelSpec, ParamSpec, load_config, save_config
+from .halo import (
+    HALO_PROFILE_REGISTRY,
+    HaloStructure,
+    compute_halo_structure,
+    evaluate_profile,
+)
 
 __all__ = [
     "Cosmology",
@@ -31,6 +37,10 @@ __all__ = [
     "ModelRegistry",
     "save_config",
     "load_config",
+    "HaloStructure",
+    "compute_halo_structure",
+    "HALO_PROFILE_REGISTRY",
+    "evaluate_profile",
 ]
 
 __version__ = "0.1.0"
