@@ -170,8 +170,10 @@ class Cosmology:
         # speed of light in km/s 
         self.c = 299792.458  # km/s
         
-        # dchi/dz 
-        self.dchi_dz = self.c/self.cosmo.Hz(self.z)
+        # dchi/dz (Mpc if use_little_h=False, Mpc/h if use_little_h=True)
+        self.dchi_dz = self.c / self.cosmo.Hz(self.z)
+        if self.use_little_h:
+            self.dchi_dz = self.dchi_dz * self.cosmo.h
          
     def _calculate_chi(self):
         
@@ -218,6 +220,12 @@ class Cosmology:
 
         return res
     
+    def to_jax_grid(self):
+        """Convert this fixed-cosmology object into an immutable JAX CosmologyGrid."""
+        from .grid import CosmologyGrid
+
+        return CosmologyGrid.from_cosmology(self)
+
     def save_grids(self, filename):
         np.savez(filename, 
                     pk=self.pk_grid, 
