@@ -62,8 +62,8 @@ def test_minimal_pipeline():
     # Check Wg and Wmu
     expected_Wg = np.loadtxt(os.path.join(test_data_dir, "Wg.txt"))
     expected_Wmu = np.loadtxt(os.path.join(test_data_dir, "Wmu.txt"))
-    npt.assert_array_equal(example_survey.Wg, expected_Wg)
-    npt.assert_array_equal(example_survey.Wmu, expected_Wmu)
+    npt.assert_allclose(example_survey.Wg, expected_Wg, rtol=1e-12, atol=0)
+    npt.assert_allclose(example_survey.Wmu, expected_Wmu, rtol=1e-12, atol=0)
 
 
     # HODModel

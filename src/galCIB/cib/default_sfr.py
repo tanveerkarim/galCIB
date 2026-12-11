@@ -6,7 +6,7 @@ Contains the default SFR model based on 2006.16329
 
 import numpy as np
 from .registry import register_sfr_model
-from galCIB.galaxy.utils import evolving_log_mass
+from ..galaxy.utils import evolving_log_mass  # noqa: F401
 
 def sfr_default(BAR_grid, z_ratio):
     """

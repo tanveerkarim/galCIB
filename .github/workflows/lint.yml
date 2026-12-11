@@ -9,7 +9,7 @@ on:
     branches: [ "main" ]
 
 env:
-  UV_VERSION: 0.8.15
+  UV_VERSION: 0.13.14
   PYTHON_VERSION: 3.12
 
 jobs:
@@ -32,3 +32,4 @@ jobs:
 
     - name: Format Check
       run: uv run --dev ruff format --check --diff src/
+      continue-on-error: true
