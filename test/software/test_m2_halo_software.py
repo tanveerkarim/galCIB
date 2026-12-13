@@ -228,6 +228,9 @@ class TestExportsAndHygiene:
 class TestHaloStructureContract:
     def test_immutability_frozen_dataclass(self, synthetic_structure: HaloStructure):
         s = synthetic_structure
+        assert s.halo_convention == "canonical"
+        assert not hasattr(s, "nu_def")
+        assert not hasattr(s, "comoving_radius")
         for attr, val in (
             ("r_delta", jnp.zeros_like(s.r_delta)),
             ("c", jnp.zeros_like(s.c)),
@@ -237,19 +240,90 @@ class TestHaloStructureContract:
             ("delta_h", 500.0),
             ("delta_wrt", "crit"),
             ("use_mean_concentration", True),
-            ("nu_def", "lagrangian"),
-            ("comoving_radius", True),
+            ("halo_convention", "legacy_dopplercib"),
         ):
             with pytest.raises(FrozenInstanceError):
                 setattr(s, attr, val)
 
+    def test_halo_convention_warnings_and_coupled_contract(
+        self, synthetic_grid: CosmologyGrid
+    ):
+        # Default / explicit "canonical" emits zero warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            s_default = compute_halo_structure(synthetic_grid)
+            s_canonical = compute_halo_structure(
+                synthetic_grid, halo_convention="canonical"
+            )
+            s_cls_canonical = HaloStructure.from_cosmology_grid(
+                synthetic_grid, halo_convention="canonical"
+            )
+
+        assert s_default.halo_convention == "canonical"
+        assert s_canonical.halo_convention == "canonical"
+        assert s_cls_canonical.halo_convention == "canonical"
+        for a, b in zip(
+            jax.tree_util.tree_leaves(s_default),
+            jax.tree_util.tree_leaves(s_canonical),
+        ):
+            npt.assert_array_equal(a, b)
+
+        # Canonical uses comoving r_delta and Lagrangian DK15 concentration
+        r_com = r_delta(synthetic_grid, delta_h=200.0, comoving_radius=True)
+        c_lag = diemer_kravtsov_concentration(synthetic_grid, nu_def="lagrangian")
+        npt.assert_allclose(s_canonical.r_delta, r_com, rtol=1e-14, atol=1e-14)
+        npt.assert_allclose(s_canonical.c, c_lag, rtol=1e-14, atol=1e-14)
+        npt.assert_allclose(
+            s_canonical.r_s, s_canonical.r_delta / s_canonical.c, rtol=1e-14
+        )
+
+        # "legacy_dopplercib" emits UserWarning on both entry points
+        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+            s_legacy = compute_halo_structure(
+                synthetic_grid, halo_convention="legacy_dopplercib"
+            )
+        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+            s_cls_legacy = HaloStructure.from_cosmology_grid(
+                synthetic_grid, halo_convention="legacy_dopplercib"
+            )
+
+        assert s_legacy.halo_convention == "legacy_dopplercib"
+        assert s_cls_legacy.halo_convention == "legacy_dopplercib"
+        for a, b in zip(
+            jax.tree_util.tree_leaves(s_legacy),
+            jax.tree_util.tree_leaves(s_cls_legacy),
+        ):
+            npt.assert_array_equal(a, b)
+
+        # Legacy uses physical r_delta and Eulerian DK15 concentration at r_phys
+        r_phys = r_delta(synthetic_grid, delta_h=200.0, comoving_radius=False)
+        c_rdelta = diemer_kravtsov_concentration(
+            synthetic_grid, r200=r_phys, nu_def="r_delta"
+        )
+        npt.assert_allclose(s_legacy.r_delta, r_phys, rtol=1e-14, atol=1e-14)
+        npt.assert_allclose(s_legacy.c, c_rdelta, rtol=1e-14, atol=1e-14)
+        npt.assert_allclose(s_legacy.r_s, s_legacy.r_delta / s_legacy.c, rtol=1e-14)
+        # Lagrangian nu and Tinker+10 b_h are shared across both conventions
+        npt.assert_array_equal(s_legacy.nu, s_canonical.nu)
+        npt.assert_array_equal(s_legacy.b_h, s_canonical.b_h)
+
+        # Removed coupled kwargs must raise TypeError
+        with pytest.raises(TypeError):
+            compute_halo_structure(synthetic_grid, nu_def="lagrangian")  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            compute_halo_structure(synthetic_grid, comoving_radius=True)  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            HaloStructure.from_cosmology_grid(synthetic_grid, nu_def="r_delta")  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            HaloStructure.from_cosmology_grid(synthetic_grid, comoving_radius=False)  # type: ignore[call-arg]
+
     @pytest.mark.parametrize(
-        "delta_h,delta_wrt,use_mean,nu_def,comoving_radius",
+        "delta_h,delta_wrt,use_mean,halo_convention",
         [
-            (200.0, "mean", False, "r_delta", False),
-            (500.0, "crit", True, "lagrangian", True),
-            (200.0, "mean", False, "lagrangian", False),
-            (200.0, "crit", False, "r_delta", True),
+            (200.0, "mean", False, "canonical"),
+            (500.0, "crit", True, "canonical"),
+            (200.0, "mean", False, "legacy_dopplercib"),
+            (500.0, "crit", True, "legacy_dopplercib"),
         ],
     )
     def test_pytree_flatten_unflatten_and_tree_map(
@@ -258,31 +332,40 @@ class TestHaloStructureContract:
         delta_h: float,
         delta_wrt: str,
         use_mean: bool,
-        nu_def: str,
-        comoving_radius: bool,
+        halo_convention: str,
     ):
-        s = compute_halo_structure(
-            synthetic_grid,
-            delta_h=delta_h,
-            delta_wrt=delta_wrt,
-            use_mean_concentration=use_mean,
-            nu_def=nu_def,
-            comoving_radius=comoving_radius,
-        )
+        if halo_convention == "legacy_dopplercib":
+            with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                s = compute_halo_structure(
+                    synthetic_grid,
+                    delta_h=delta_h,
+                    delta_wrt=delta_wrt,
+                    use_mean_concentration=use_mean,
+                    halo_convention=halo_convention,
+                )
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                s = compute_halo_structure(
+                    synthetic_grid,
+                    delta_h=delta_h,
+                    delta_wrt=delta_wrt,
+                    use_mean_concentration=use_mean,
+                    halo_convention=halo_convention,
+                )
         leaves, treedef = jax.tree_util.tree_flatten(s)
         assert len(leaves) == 5
 
         children, aux = s.tree_flatten()
         assert len(children) == 5
-        assert aux == (delta_h, delta_wrt, use_mean, nu_def, comoving_radius)
+        assert aux == (delta_h, delta_wrt, use_mean, halo_convention)
 
         restored = jax.tree_util.tree_unflatten(treedef, leaves)
         assert isinstance(restored, HaloStructure)
         assert restored.delta_h == delta_h
         assert restored.delta_wrt == delta_wrt
         assert restored.use_mean_concentration is use_mean
-        assert restored.nu_def == nu_def
-        assert restored.comoving_radius is comoving_radius
+        assert restored.halo_convention == halo_convention
         for orig, rec in zip(leaves, jax.tree_util.tree_leaves(restored)):
             npt.assert_array_equal(rec, orig)
 
@@ -292,8 +375,7 @@ class TestHaloStructureContract:
         assert scaled.delta_h == delta_h
         assert scaled.delta_wrt == delta_wrt
         assert scaled.use_mean_concentration is use_mean
-        assert scaled.nu_def == nu_def
-        assert scaled.comoving_radius is comoving_radius
+        assert scaled.halo_convention == halo_convention
         npt.assert_allclose(scaled.r_s, 2.0 * s.r_s, rtol=1e-14)
         npt.assert_allclose(scaled.b_h, 2.0 * s.b_h, rtol=1e-14)
 
@@ -338,7 +420,7 @@ class TestHaloStructureContract:
         assert nu.shape == expected_shape and nu.dtype == jnp.float64
 
         conc = diemer_kravtsov_concentration(
-            grid, r200=rd, use_mean=use_mean_concentration
+            grid, use_mean=use_mean_concentration
         )
         assert conc.shape == expected_shape and conc.dtype == jnp.float64
 
@@ -358,22 +440,34 @@ class TestHaloStructureContract:
                 "delta_h": 500.0,
                 "delta_wrt": "crit",
                 "use_mean_concentration": True,
-                "nu_def": "lagrangian",
-                "comoving_radius": True,
+                "halo_convention": "canonical",
+            },
+            {
+                "delta_h": 200.0,
+                "delta_wrt": "mean",
+                "use_mean_concentration": False,
+                "halo_convention": "legacy_dopplercib",
             },
         ],
     )
     def test_from_cosmology_grid_equals_compute_halo_structure(
         self, synthetic_grid: CosmologyGrid, kwargs: dict
     ):
-        s_cls = HaloStructure.from_cosmology_grid(synthetic_grid, **kwargs)
-        s_fn = compute_halo_structure(synthetic_grid, **kwargs)
+        if kwargs.get("halo_convention") == "legacy_dopplercib":
+            with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                s_cls = HaloStructure.from_cosmology_grid(synthetic_grid, **kwargs)
+            with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                s_fn = compute_halo_structure(synthetic_grid, **kwargs)
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                s_cls = HaloStructure.from_cosmology_grid(synthetic_grid, **kwargs)
+                s_fn = compute_halo_structure(synthetic_grid, **kwargs)
 
         assert s_cls.delta_h == s_fn.delta_h
         assert s_cls.delta_wrt == s_fn.delta_wrt
         assert s_cls.use_mean_concentration == s_fn.use_mean_concentration
-        assert s_cls.nu_def == s_fn.nu_def
-        assert s_cls.comoving_radius == s_fn.comoving_radius
+        assert s_cls.halo_convention == s_fn.halo_convention
         for a, b in zip(
             jax.tree_util.tree_leaves(s_cls), jax.tree_util.tree_leaves(s_fn)
         ):
@@ -389,21 +483,21 @@ class TestHaloStructureContract:
             nonlocal trace_count
             trace_count += 1
             tag_wrt = 1.0 if struct.delta_wrt == "mean" else 2.0
-            tag_nu = 0.0 if struct.nu_def == "r_delta" else 10.0
-            tag_com = 0.0 if not struct.comoving_radius else 100.0
+            tag_mean = 10.0 if struct.use_mean_concentration else 0.0
+            tag_conv = 0.0 if struct.halo_convention == "canonical" else 100.0
             return (
                 tag_wrt * jnp.sum(struct.r_s * struct.b_h)
                 + struct.delta_h
-                + tag_nu
-                + tag_com
+                + tag_mean
+                + tag_conv
             )
 
         s1 = compute_halo_structure(
             synthetic_grid,
             delta_h=200.0,
             delta_wrt="mean",
-            nu_def="r_delta",
-            comoving_radius=False,
+            use_mean_concentration=False,
+            halo_convention="canonical",
         )
         s2 = jax.tree_util.tree_map(lambda x: x * 1.1, s1)  # same shape & static aux
         s3 = compute_halo_structure(synthetic_grid, delta_h=200.0, delta_wrt="crit")
@@ -412,16 +506,17 @@ class TestHaloStructureContract:
             synthetic_grid,
             delta_h=200.0,
             delta_wrt="mean",
-            nu_def="lagrangian",
-            comoving_radius=False,
+            use_mean_concentration=True,
+            halo_convention="canonical",
         )
-        s6 = compute_halo_structure(
-            synthetic_grid,
-            delta_h=200.0,
-            delta_wrt="mean",
-            nu_def="r_delta",
-            comoving_radius=True,
-        )
+        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+            s6 = compute_halo_structure(
+                synthetic_grid,
+                delta_h=200.0,
+                delta_wrt="mean",
+                use_mean_concentration=False,
+                halo_convention="legacy_dopplercib",
+            )
 
         out1 = summarize(s1)
         assert trace_count == 1
@@ -465,42 +560,28 @@ class TestHaloStructureContract:
     ):
         expected_shape = (synthetic_grid.NMh, synthetic_grid.Nz)
 
-        # r_delta comoving_radius=True multiplies physical r_delta by (1 + z)
-        r_phys = r_delta(synthetic_grid, delta_h=200.0, comoving_radius=False)
+        # r_delta defaults to comoving_radius=True and equals (1 + z) * r_phys
+        r_default = r_delta(synthetic_grid, delta_h=200.0)
         r_com = r_delta(synthetic_grid, delta_h=200.0, comoving_radius=True)
-        assert r_com.shape == expected_shape and r_com.dtype == jnp.float64
+        r_phys = r_delta(synthetic_grid, delta_h=200.0, comoving_radius=False)
+        assert r_default.shape == expected_shape and r_default.dtype == jnp.float64
+        assert r_phys.shape == expected_shape and r_phys.dtype == jnp.float64
+        npt.assert_array_equal(r_default, r_com)
         npt.assert_allclose(
             r_com, r_phys * (1.0 + synthetic_grid.z)[None, :], rtol=1e-14
         )
 
-        # diemer_kravtsov_concentration(grid) with default r200=None (nu_def="r_delta")
+        # diemer_kravtsov_concentration(grid) defaults to nu_def="lagrangian"
         c_default = diemer_kravtsov_concentration(synthetic_grid)
-        c_explicit = diemer_kravtsov_concentration(
-            synthetic_grid, r200=r_phys, nu_def="r_delta"
-        )
-        assert c_default.shape == expected_shape and c_default.dtype == jnp.float64
-        assert np.all(np.isfinite(c_default))
-        npt.assert_allclose(c_default, c_explicit, rtol=1e-14, atol=1e-14)
-
-        # Custom delta_h & comoving_radius with r200=None (nu_def="r_delta")
-        r500_com = r_delta(synthetic_grid, delta_h=500.0, comoving_radius=True)
-        c_500_default = diemer_kravtsov_concentration(
-            synthetic_grid, delta_h=500.0, nu_def="r_delta", comoving_radius=True
-        )
-        c_500_explicit = diemer_kravtsov_concentration(
-            synthetic_grid, r200=r500_com, nu_def="r_delta"
-        )
-        npt.assert_allclose(c_500_default, c_500_explicit, rtol=1e-14, atol=1e-14)
-
-        # diemer_kravtsov_concentration(grid, nu_def="lagrangian") with r200=None
         c_lag_none = diemer_kravtsov_concentration(
             synthetic_grid, nu_def="lagrangian"
         )
         c_lag_ignored_r200 = diemer_kravtsov_concentration(
             synthetic_grid, r200=r_phys, nu_def="lagrangian"
         )
-        assert c_lag_none.shape == expected_shape and c_lag_none.dtype == jnp.float64
-        assert np.all(np.isfinite(c_lag_none))
+        assert c_default.shape == expected_shape and c_default.dtype == jnp.float64
+        assert np.all(np.isfinite(c_default))
+        npt.assert_array_equal(c_default, c_lag_none)
         npt.assert_array_equal(c_lag_none, c_lag_ignored_r200)
 
         c_lag_mean = diemer_kravtsov_concentration(
@@ -508,6 +589,35 @@ class TestHaloStructureContract:
         )
         assert c_lag_mean.shape == expected_shape and c_lag_mean.dtype == jnp.float64
         assert not np.allclose(c_lag_mean, c_lag_none)
+
+        # nu_def="r_delta" with r200=None always uses physical r_delta(..., comoving_radius=False)
+        c_rdelta_none = diemer_kravtsov_concentration(
+            synthetic_grid, nu_def="r_delta"
+        )
+        c_rdelta_explicit = diemer_kravtsov_concentration(
+            synthetic_grid, r200=r_phys, nu_def="r_delta"
+        )
+        assert (
+            c_rdelta_none.shape == expected_shape
+            and c_rdelta_none.dtype == jnp.float64
+        )
+        npt.assert_allclose(c_rdelta_none, c_rdelta_explicit, rtol=1e-14, atol=1e-14)
+
+        # Custom delta_h with nu_def="r_delta" & r200=None uses physical R_500c
+        r500_phys = r_delta(synthetic_grid, delta_h=500.0, comoving_radius=False)
+        c_500_default = diemer_kravtsov_concentration(
+            synthetic_grid, delta_h=500.0, nu_def="r_delta"
+        )
+        c_500_explicit = diemer_kravtsov_concentration(
+            synthetic_grid, r200=r500_phys, nu_def="r_delta"
+        )
+        npt.assert_allclose(c_500_default, c_500_explicit, rtol=1e-14, atol=1e-14)
+
+        # comoving_radius kwarg was removed from diemer_kravtsov_concentration
+        with pytest.raises(TypeError):
+            diemer_kravtsov_concentration(
+                synthetic_grid, comoving_radius=True  # type: ignore[call-arg]
+            )
 
         # peak_height_nu with explicit 1D & 2D radius and custom delta_c
         r_lag = lagrangian_radius(synthetic_grid)
@@ -631,9 +741,13 @@ class TestErrorHandlingAndValidation:
         for bad_wrt in ("invalid", "200m", "MEAN", ""):
             with pytest.raises(ValueError, match="delta_wrt must be one of"):
                 compute_halo_structure(synthetic_grid, delta_wrt=bad_wrt)
-        for bad_nu_def in ("eulerian", "R_DELTA", "200c", ""):
-            with pytest.raises(ValueError, match="nu_def must be one of"):
-                compute_halo_structure(synthetic_grid, nu_def=bad_nu_def)
+        for bad_conv in ("legacy", "dopplercib", "CANONICAL", "r_delta", ""):
+            with pytest.raises(ValueError, match="halo_convention must be one of"):
+                compute_halo_structure(synthetic_grid, halo_convention=bad_conv)
+            with pytest.raises(ValueError, match="halo_convention must be one of"):
+                HaloStructure.from_cosmology_grid(
+                    synthetic_grid, halo_convention=bad_conv
+                )
 
     def test_compute_halo_structure_fail_fast_validation(
         self,
@@ -645,14 +759,24 @@ class TestErrorHandlingAndValidation:
 
         monkeypatch.setattr(structure_mod, "r_delta", _must_not_run)
 
-        with pytest.raises(ValueError, match="delta_wrt must be one of"):
-            compute_halo_structure(synthetic_grid, delta_wrt="invalid")
-        with pytest.raises(ValueError, match="nu_def must be one of"):
-            compute_halo_structure(synthetic_grid, nu_def="invalid")
-        with pytest.raises(
-            ValueError, match="delta_h must be finite and strictly positive"
-        ):
-            compute_halo_structure(synthetic_grid, delta_h=float("nan"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ValueError, match="delta_wrt must be one of"):
+                compute_halo_structure(
+                    synthetic_grid,
+                    delta_wrt="invalid",
+                    halo_convention="legacy_dopplercib",
+                )
+            with pytest.raises(ValueError, match="halo_convention must be one of"):
+                compute_halo_structure(synthetic_grid, halo_convention="invalid")
+            with pytest.raises(
+                ValueError, match="delta_h must be finite and strictly positive"
+            ):
+                compute_halo_structure(
+                    synthetic_grid,
+                    delta_h=float("nan"),
+                    halo_convention="legacy_dopplercib",
+                )
 
     def test_sigma_R_invalid_radius_shapes(self, synthetic_grid: CosmologyGrid):
         # 0D scalar radius
@@ -956,10 +1080,11 @@ class TestHaloProfileRegistryAndSpecs:
 
 class TestJaxJitAndVmap:
     @pytest.mark.parametrize(
-        "delta_h,delta_wrt,use_mean,nu_def,comoving_radius",
+        "delta_h,delta_wrt,use_mean,halo_convention",
         [
-            (200.0, "mean", False, "r_delta", False),
-            (500.0, "crit", True, "lagrangian", True),
+            (200.0, "mean", False, "canonical"),
+            (500.0, "crit", True, "canonical"),
+            (200.0, "mean", False, "legacy_dopplercib"),
         ],
     )
     def test_jit_compute_halo_structure(
@@ -968,8 +1093,7 @@ class TestJaxJitAndVmap:
         delta_h: float,
         delta_wrt: str,
         use_mean: bool,
-        nu_def: str,
-        comoving_radius: bool,
+        halo_convention: str,
     ):
         jit_compute = jax.jit(
             compute_halo_structure,
@@ -977,31 +1101,47 @@ class TestJaxJitAndVmap:
                 "delta_h",
                 "delta_wrt",
                 "use_mean_concentration",
-                "nu_def",
-                "comoving_radius",
+                "halo_convention",
             ),
         )
-        eager = compute_halo_structure(
-            synthetic_grid,
-            delta_h=delta_h,
-            delta_wrt=delta_wrt,
-            use_mean_concentration=use_mean,
-            nu_def=nu_def,
-            comoving_radius=comoving_radius,
-        )
-        jitted = jit_compute(
-            synthetic_grid,
-            delta_h=delta_h,
-            delta_wrt=delta_wrt,
-            use_mean_concentration=use_mean,
-            nu_def=nu_def,
-            comoving_radius=comoving_radius,
-        )
+        if halo_convention == "legacy_dopplercib":
+            with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                eager = compute_halo_structure(
+                    synthetic_grid,
+                    delta_h=delta_h,
+                    delta_wrt=delta_wrt,
+                    use_mean_concentration=use_mean,
+                    halo_convention=halo_convention,
+                )
+            with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                jitted = jit_compute(
+                    synthetic_grid,
+                    delta_h=delta_h,
+                    delta_wrt=delta_wrt,
+                    use_mean_concentration=use_mean,
+                    halo_convention=halo_convention,
+                )
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                eager = compute_halo_structure(
+                    synthetic_grid,
+                    delta_h=delta_h,
+                    delta_wrt=delta_wrt,
+                    use_mean_concentration=use_mean,
+                    halo_convention=halo_convention,
+                )
+                jitted = jit_compute(
+                    synthetic_grid,
+                    delta_h=delta_h,
+                    delta_wrt=delta_wrt,
+                    use_mean_concentration=use_mean,
+                    halo_convention=halo_convention,
+                )
         assert jitted.delta_h == eager.delta_h
         assert jitted.delta_wrt == eager.delta_wrt
         assert jitted.use_mean_concentration == eager.use_mean_concentration
-        assert jitted.nu_def == eager.nu_def
-        assert jitted.comoving_radius == eager.comoving_radius
+        assert jitted.halo_convention == eager.halo_convention
         for a, b in zip(
             jax.tree_util.tree_leaves(eager), jax.tree_util.tree_leaves(jitted)
         ):
@@ -1269,36 +1409,55 @@ class TestJaxJitAndVmap:
     ):
         expected_shape = (synthetic_grid.NMh, synthetic_grid.Nz)
 
-        abstract_default = jax.eval_shape(compute_halo_structure, synthetic_grid)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            abstract_default = jax.eval_shape(compute_halo_structure, synthetic_grid)
         assert isinstance(abstract_default, HaloStructure)
         assert abstract_default.delta_h == 200.0
         assert abstract_default.delta_wrt == "mean"
         assert abstract_default.use_mean_concentration is False
-        assert abstract_default.nu_def == "r_delta"
-        assert abstract_default.comoving_radius is False
+        assert abstract_default.halo_convention == "canonical"
         for leaf in jax.tree_util.tree_leaves(abstract_default):
             assert isinstance(leaf, jax.ShapeDtypeStruct)
             assert leaf.shape == expected_shape
             assert leaf.dtype == jnp.float64
 
-        abstract_custom = jax.eval_shape(
-            lambda g: compute_halo_structure(
-                g,
-                delta_h=500.0,
-                delta_wrt="crit",
-                use_mean_concentration=True,
-                nu_def="lagrangian",
-                comoving_radius=True,
-            ),
-            synthetic_grid,
-        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            abstract_custom = jax.eval_shape(
+                lambda g: compute_halo_structure(
+                    g,
+                    delta_h=500.0,
+                    delta_wrt="crit",
+                    use_mean_concentration=True,
+                    halo_convention="canonical",
+                ),
+                synthetic_grid,
+            )
         assert isinstance(abstract_custom, HaloStructure)
         assert abstract_custom.delta_h == 500.0
         assert abstract_custom.delta_wrt == "crit"
         assert abstract_custom.use_mean_concentration is True
-        assert abstract_custom.nu_def == "lagrangian"
-        assert abstract_custom.comoving_radius is True
+        assert abstract_custom.halo_convention == "canonical"
         for leaf in jax.tree_util.tree_leaves(abstract_custom):
+            assert isinstance(leaf, jax.ShapeDtypeStruct)
+            assert leaf.shape == expected_shape
+            assert leaf.dtype == jnp.float64
+
+        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+            abstract_legacy = jax.eval_shape(
+                lambda g: compute_halo_structure(
+                    g,
+                    delta_h=200.0,
+                    delta_wrt="mean",
+                    use_mean_concentration=False,
+                    halo_convention="legacy_dopplercib",
+                ),
+                synthetic_grid,
+            )
+        assert isinstance(abstract_legacy, HaloStructure)
+        assert abstract_legacy.halo_convention == "legacy_dopplercib"
+        for leaf in jax.tree_util.tree_leaves(abstract_legacy):
             assert isinstance(leaf, jax.ShapeDtypeStruct)
             assert leaf.shape == expected_shape
             assert leaf.dtype == jnp.float64
@@ -1306,8 +1465,9 @@ class TestJaxJitAndVmap:
     @pytest.mark.parametrize(
         "kwargs",
         [
-            {"delta_wrt": "mean", "nu_def": "r_delta", "comoving_radius": False},
-            {"delta_wrt": "crit", "nu_def": "lagrangian", "comoving_radius": True},
+            {"delta_wrt": "mean", "halo_convention": "canonical"},
+            {"delta_wrt": "crit", "halo_convention": "canonical"},
+            {"delta_wrt": "mean", "halo_convention": "legacy_dopplercib"},
         ],
     )
     def test_phase2_vmap_compute_halo_structure_over_batched_grid(
@@ -1329,19 +1489,28 @@ class TestJaxJitAndVmap:
         batched_grid = jax.tree_util.tree_map(
             lambda *xs: jnp.stack(xs, axis=0), *grids
         )
-        vmapped = jax.jit(
-            jax.vmap(lambda g: compute_halo_structure(g, **kwargs))
-        )(batched_grid)
+        if kwargs["halo_convention"] == "legacy_dopplercib":
+            with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                vmapped = jax.jit(
+                    jax.vmap(lambda g: compute_halo_structure(g, **kwargs))
+                )(batched_grid)
+            with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                refs = [compute_halo_structure(g, **kwargs) for g in grids]
+        else:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                vmapped = jax.jit(
+                    jax.vmap(lambda g: compute_halo_structure(g, **kwargs))
+                )(batched_grid)
+                refs = [compute_halo_structure(g, **kwargs) for g in grids]
 
-        refs = [compute_halo_structure(g, **kwargs) for g in grids]
         expected = jax.tree_util.tree_map(
             lambda *xs: jnp.stack(xs, axis=0), *refs
         )
 
         assert isinstance(vmapped, HaloStructure)
         assert vmapped.delta_wrt == kwargs["delta_wrt"]
-        assert vmapped.nu_def == kwargs["nu_def"]
-        assert vmapped.comoving_radius is kwargs["comoving_radius"]
+        assert vmapped.halo_convention == kwargs["halo_convention"]
         expected_shape = (len(grids), grids[0].NMh, grids[0].Nz)
         for actual_leaf, ref_leaf in zip(
             jax.tree_util.tree_leaves(vmapped),

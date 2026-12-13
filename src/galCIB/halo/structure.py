@@ -16,30 +16,29 @@ All functions respect ``grid.use_little_h``:
   ``1 / h^2`` so dimensionless ``k * R``, ``sigma(R)``, ``nu``, ``c``, and
   ``b_h`` are strictly ``h``-invariant).
 
-Phase-1 Legacy Compatibility Switches
--------------------------------------
-Two switches preserve exact Phase-1 parity with legacy :class:`SatProfile` and
-``DopplerCIB`` (verified directly in ``DopplerCIB`` commit ``5ebdf04``,
-``hmf_unfw_bias.py`` lines 41-49, 73-83, 282-328) while exposing the canonical
-literature definitions for Milestone 5:
+Halo Convention Switch (``halo_convention``)
+--------------------------------------------
+:func:`compute_halo_structure` accepts a single explicit ``halo_convention``
+switch so coupled concentration and radius conventions cannot be mixed into an
+unphysical hybrid:
 
-1. ``nu_def`` (default ``"r_delta"``): Diemer & Kravtsov (2015,
-   arXiv:1407.4730, Eqs. 1, 9 & Table 3; Colossus ``diemer15``) calibrate
-   ``c_200c(nu, n_k)`` against the **Lagrangian** peak height
-   ``nu = delta_c / sigma(R_L, z)`` (``nu_def="lagrangian"``). Legacy
-   ``SatProfile`` / ``DopplerCIB`` instead evaluated ``nu`` at ``r_delta``
-   (``nu_def="r_delta"``), overestimating ``c(M, z)`` by ~2-3x.
-2. ``comoving_radius`` (default ``False``): ``grid.rho_crit`` is physical
-   ``rho_c(z)``, so ``r_delta`` with ``comoving_radius=False`` is in **physical
-   (proper)** ``Mpc`` (or ``Mpc / h``), matching legacy ``SatProfile`` /
-   ``DopplerCIB``. Setting ``comoving_radius=True`` multiplies ``r_delta`` (and
-   hence ``r_s = r_delta / c``) by ``(1 + z)`` into **comoving** units matching
-   comoving wavenumber ``grid.k`` (Asgari, Mead & Heymans 2023,
-   arXiv:2303.08752; Cooray & Sheth 2002, astro-ph/0206508).
+- ``"canonical"`` (default): Literature-consistent Diemer & Kravtsov (2015,
+  arXiv:1407.4730, Eqs. 1, 9 & Table 3; Colossus ``diemer15``) using comoving
+  Lagrangian peak height ``nu = delta_c / sigma(R_L, z)`` and comoving halo
+  radii ``R_{Delta,c,com} = (1 + z) R_{Delta,c,phys}`` matching comoving
+  wavenumber ``grid.k`` (Asgari, Mead & Heymans 2023, arXiv:2303.08752 §§3.1,
+  3.5; Cooray & Sheth 2002, astro-ph/0206508).
+- ``"legacy_dopplercib"``: Reproduces legacy :class:`SatProfile` and
+  ``DopplerCIB`` (commit ``5ebdf04``, ``hmf_unfw_bias.py`` lines 41-49, 73-83,
+  282-328) for Phase-1 regression parity: evaluates DK15 ``nu`` at physical
+  ``R_{Delta,c,phys}`` and omits the ``(1 + z)`` comoving factor on
+  ``r_delta``/``r_s``. Emits a ``UserWarning`` when selected. See
+  ``docs/LEGACY_PHYSICS_LEDGER.md`` for full provenance and ``C_ell`` impact.
 """
 
 from dataclasses import dataclass
 import math
+import warnings
 
 import jax
 import jax.numpy as jnp
@@ -64,7 +63,8 @@ _DK15_MEAN = (7.14, 1.60, 4.10, 0.75, 1.40, 0.67)
 _DK15_KAPPA = 0.69
 
 _VALID_DELTA_WRT = ("mean", "crit")
-_VALID_NU_DEF = ("r_delta", "lagrangian")
+_VALID_NU_DEF = ("lagrangian", "r_delta")
+_VALID_HALO_CONVENTIONS = ("canonical", "legacy_dopplercib")
 
 
 def _validate_positive_finite(name: str, value: float) -> float:
@@ -150,7 +150,7 @@ def r_delta(
     grid: CosmologyGrid,
     delta_h: float = 200.0,
     *,
-    comoving_radius: bool = False,
+    comoving_radius: bool = True,
 ) -> Array:
     """Compute halo overdensity radius ``R_Delta(M_h, z)`` w.r.t. ``rho_crit(z)``.
 
@@ -163,15 +163,16 @@ def r_delta(
             ``rho_crit``.
         delta_h: Overdensity threshold relative to critical density
             (default ``200.0``). Must be finite and strictly positive.
-        comoving_radius: If ``False`` (default, Phase-1 legacy parity with
-            :class:`SatProfile` and ``DopplerCIB`` ``hmf_unfw_bias.py:41-49``),
-            returns **physical (proper)** radius ``R_{Delta,c,phys}``. If
-            ``True``, multiplies by ``(1 + z)`` to return **comoving** radius
-            ``R_{Delta,c,com}`` matching comoving wavenumber ``grid.k``.
+        comoving_radius: If ``True`` (default, canonical comoving convention
+            matching comoving wavenumber ``grid.k``), multiplies by ``(1 + z)``
+            to return **comoving** radius ``R_{Delta,c,com}``. If ``False``,
+            returns **physical (proper)** radius ``R_{Delta,c,phys}`` (matching
+            legacy :class:`SatProfile`, ``DopplerCIB`` ``hmf_unfw_bias.py:41-49``,
+            and Colossus ``mass_so.M_to_R``).
 
     Returns:
-        Halo radii of shape ``(NMh, Nz)`` in physical (``comoving_radius=False``)
-        or comoving (``comoving_radius=True``) ``Mpc`` (or ``Mpc / h`` when
+        Halo radii of shape ``(NMh, Nz)`` in comoving (``comoving_radius=True``)
+        or physical (``comoving_radius=False``) ``Mpc`` (or ``Mpc / h`` when
         ``grid.use_little_h=True``).
 
     Raises:
@@ -276,10 +277,9 @@ def diemer_kravtsov_concentration(
     *,
     delta_h: float = 200.0,
     use_mean: bool = False,
-    nu_def: str = "r_delta",
-    comoving_radius: bool = False,
+    nu_def: str = "lagrangian",
 ) -> Array:
-    """Compute halo concentration ``c(M_h, z)`` using the Diemer & Kravtsov (2015) functional form.
+    """Compute halo concentration ``c(M_h, z)`` via Diemer & Kravtsov (2015).
 
     Evaluates Eq. 9 & Table 3 of Diemer & Kravtsov (2015, arXiv:1407.4730) with
     local power-spectrum slope ``n(k_R)`` at ``k_R = 0.69 * 2 pi / R_L``
@@ -287,13 +287,13 @@ def diemer_kravtsov_concentration(
 
     .. note::
         **Peak-height convention (``nu_def``):**
-        - ``nu_def="lagrangian"`` implements the canonical Diemer & Kravtsov
-          (2015) and Colossus ``diemer15`` definition using Lagrangian peak
-          height ``nu = delta_c / sigma(R_L, z)``.
-        - ``nu_def="r_delta"`` (Phase-1 default for exact parity with legacy
-          :class:`SatProfile` and ``DopplerCIB`` ``hmf_unfw_bias.py:73-83, 282-306``)
-          evaluates ``nu`` at ``r200`` (Eulerian ``R_Delta``), which
-          overestimates ``c(M, z)`` by ~2-3x relative to arXiv:1407.4730.
+        - ``nu_def="lagrangian"`` (default): Canonical Diemer & Kravtsov (2015)
+          and Colossus ``diemer15`` definition using Lagrangian peak height
+          ``nu = delta_c / sigma(R_L, z)``.
+        - ``nu_def="r_delta"``: Legacy :class:`SatProfile` / ``DopplerCIB``
+          (``hmf_unfw_bias.py:73-83, 282-306``) convention evaluating ``nu`` at
+          physical ``R_{Delta,c,phys}``, which overestimates ``c(M, z)`` by up
+          to ~3.1x (see ``docs/LEGACY_PHYSICS_LEDGER.md``).
 
     .. note::
         DK15 Table 3 is calibrated specifically for ``200c`` (``delta_h=200.0``).
@@ -302,26 +302,25 @@ def diemer_kravtsov_concentration(
 
     Args:
         grid: :class:`CosmologyGrid`.
-        r200: Optional overdensity radius of shape ``(NMh, Nz)`` used when
-            ``nu_def="r_delta"``. If ``None``, computed via
-            :func:`r_delta(grid, delta_h=delta_h, comoving_radius=comoving_radius)`.
+        r200: Optional physical overdensity radius of shape ``(NMh, Nz)`` used
+            only when ``nu_def="r_delta"``. If ``None``, computed via
+            :func:`r_delta(grid, delta_h=delta_h, comoving_radius=False)`.
             Ignored when ``nu_def="lagrangian"``.
         delta_h: Overdensity threshold used when ``r200`` is ``None`` and
             ``nu_def="r_delta"`` (default ``200.0``).
         use_mean: If ``True``, use DK15 mean relation; if ``False`` (default),
             use DK15 median relation.
-        nu_def: Peak-height radius convention: ``"r_delta"`` (default, Phase-1
-            legacy parity) or ``"lagrangian"`` (canonical arXiv:1407.4730 /
-            Colossus ``diemer15``).
-        comoving_radius: Passed to :func:`r_delta` if ``r200 is None`` and
-            ``nu_def="r_delta"``.
+        nu_def: Peak-height radius convention: ``"lagrangian"`` (default,
+            canonical arXiv:1407.4730 / Colossus ``diemer15``) or ``"r_delta"``
+            (legacy ``DopplerCIB`` / :class:`SatProfile` parity).
 
     Returns:
         Halo concentration ``c(M_h, z)`` of shape ``(NMh, Nz)`` [dimensionless].
 
     Raises:
-        ValueError: If ``nu_def`` is not ``"r_delta"`` or ``"lagrangian"``, or
-            if ``delta_h`` is invalid when ``r200 is None``.
+        ValueError: If ``nu_def`` is not ``"lagrangian"`` or ``"r_delta"``, or
+            if ``delta_h`` is invalid when ``r200 is None`` and
+            ``nu_def="r_delta"``.
     """
     if nu_def not in _VALID_NU_DEF:
         raise ValueError(
@@ -332,7 +331,7 @@ def diemer_kravtsov_concentration(
         nu_val = peak_height_nu(grid)
     else:
         rad_delta = (
-            r_delta(grid, delta_h=delta_h, comoving_radius=comoving_radius)
+            r_delta(grid, delta_h=delta_h, comoving_radius=False)
             if r200 is None
             else r200
         )
@@ -446,13 +445,15 @@ class HaloStructure:
     .. note::
         ``r_delta`` is always computed relative to ``rho_crit(z)`` (``R_{Delta,c}``),
         whereas ``delta_wrt`` (default ``"mean"``, i.e. ``200m``) governs
-        Tinker+2010 halo bias ``b_h`` (matching legacy :class:`SatProfile` and
-        ``grid.hmf_grid`` ``200m`` convention).
+        Tinker+2010 halo bias ``b_h`` (matching ``grid.hmf_grid`` ``200m``
+        convention; see ``docs/LEGACY_PHYSICS_LEDGER.md`` for the ``200m`` vs.
+        ``200c`` mass-definition harmonization note).
 
     Attributes:
         r_delta: Critical-overdensity radius ``R_{Delta,c}(M_h, z)``, shape
-            ``(NMh, Nz)`` in physical (``comoving_radius=False``) or comoving
-            (``comoving_radius=True``) ``Mpc`` (or ``Mpc / h``).
+            ``(NMh, Nz)`` in comoving (``halo_convention="canonical"``) or
+            physical (``halo_convention="legacy_dopplercib"``) ``Mpc`` (or
+            ``Mpc / h``).
         c: Halo concentration ``c(M_h, z)``, shape ``(NMh, Nz)`` [dimensionless].
         r_s: Characteristic NFW scale radius ``r_s = r_delta / c``, shape
             ``(NMh, Nz)`` [same length convention as ``r_delta``].
@@ -463,10 +464,8 @@ class HaloStructure:
         delta_h: Overdensity threshold (static metadata, default ``200.0``).
         delta_wrt: Bias overdensity reference ``"mean"`` or ``"crit"`` (static).
         use_mean_concentration: DK15 mean vs. median flag (static).
-        nu_def: Peak-height convention used inside DK15 ``c(M, z)``,
-            ``"r_delta"`` or ``"lagrangian"`` (static).
-        comoving_radius: Whether ``r_delta`` and ``r_s`` include ``(1 + z)``
-            comoving conversion (static).
+        halo_convention: ``"canonical"`` (default) or ``"legacy_dopplercib"``
+            (static).
     """
 
     r_delta: Array
@@ -477,36 +476,33 @@ class HaloStructure:
     delta_h: float = 200.0
     delta_wrt: str = "mean"
     use_mean_concentration: bool = False
-    nu_def: str = "r_delta"
-    comoving_radius: bool = False
+    halo_convention: str = "canonical"
 
     def tree_flatten(
         self,
-    ) -> tuple[tuple[Array, ...], tuple[float, str, bool, str, bool]]:
+    ) -> tuple[tuple[Array, ...], tuple[float, str, bool, str]]:
         children = (self.r_delta, self.c, self.r_s, self.nu, self.b_h)
         aux = (
             self.delta_h,
             self.delta_wrt,
             self.use_mean_concentration,
-            self.nu_def,
-            self.comoving_radius,
+            self.halo_convention,
         )
         return children, aux
 
     @classmethod
     def tree_unflatten(
         cls,
-        aux_data: tuple[float, str, bool, str, bool],
+        aux_data: tuple[float, str, bool, str],
         children: tuple[Array, ...],
     ) -> "HaloStructure":
-        delta_h, delta_wrt, use_mean, nu_def, comoving_radius = aux_data
+        delta_h, delta_wrt, use_mean, halo_convention = aux_data
         return cls(
             *children,
             delta_h=delta_h,
             delta_wrt=delta_wrt,
             use_mean_concentration=use_mean,
-            nu_def=nu_def,
-            comoving_radius=comoving_radius,
+            halo_convention=halo_convention,
         )
 
     @classmethod
@@ -517,8 +513,7 @@ class HaloStructure:
         delta_h: float = 200.0,
         delta_wrt: str = "mean",
         use_mean_concentration: bool = False,
-        nu_def: str = "r_delta",
-        comoving_radius: bool = False,
+        halo_convention: str = "canonical",
     ) -> "HaloStructure":
         """Compute and cache :class:`HaloStructure` from a :class:`CosmologyGrid`."""
         return compute_halo_structure(
@@ -526,8 +521,7 @@ class HaloStructure:
             delta_h=delta_h,
             delta_wrt=delta_wrt,
             use_mean_concentration=use_mean_concentration,
-            nu_def=nu_def,
-            comoving_radius=comoving_radius,
+            halo_convention=halo_convention,
         )
 
 
@@ -537,16 +531,15 @@ def compute_halo_structure(
     delta_h: float = 200.0,
     delta_wrt: str = "mean",
     use_mean_concentration: bool = False,
-    nu_def: str = "r_delta",
-    comoving_radius: bool = False,
+    halo_convention: str = "canonical",
 ) -> HaloStructure:
     """Compute cosmology-only halo structure (:class:`HaloStructure`) in pure JAX.
 
-    Pure functional (no global config mutation) and fully compatible with
+    Pure functional (no global JAX config mutation) and fully compatible with
     ``jax.jit``, ``jax.vmap``, and Phase-2 differentiation w.r.t. cosmological
     arrays stored in ``grid``. When wrapping with ``jax.jit``, pass
     ``static_argnames=("delta_h", "delta_wrt", "use_mean_concentration",
-    "nu_def", "comoving_radius")`` if varying those keyword flags.
+    "halo_convention")`` if varying those keyword flags.
 
     Args:
         grid: :class:`CosmologyGrid`.
@@ -557,39 +550,54 @@ def compute_halo_structure(
             ``rho_crit(z)``.
         use_mean_concentration: Use DK15 mean relation if ``True``, median if
             ``False`` (default).
-        nu_def: Peak-height convention for DK15 ``c(M, z)``: ``"r_delta"``
-            (default, Phase-1 legacy parity with :class:`SatProfile` /
-            ``DopplerCIB``) or ``"lagrangian"`` (canonical arXiv:1407.4730 /
-            Colossus ``diemer15``).
-        comoving_radius: If ``False`` (default, Phase-1 legacy parity),
-            ``r_delta`` and ``r_s`` are physical (proper) radii; if ``True``,
-            multiplied by ``(1 + z)`` into comoving units matching ``grid.k``.
+        halo_convention: Coupled concentration + radius convention:
+            - ``"canonical"`` (default): Lagrangian ``nu(R_L)`` in DK15
+              (arXiv:1407.4730; Colossus ``diemer15``) and comoving
+              ``r_delta = (1 + z) * r_delta_phys`` matching comoving ``grid.k``
+              (arXiv:2303.08752 §§3.1, 3.5).
+            - ``"legacy_dopplercib"``: Legacy :class:`SatProfile` / ``DopplerCIB``
+              (commit ``5ebdf04``, ``hmf_unfw_bias.py``) parity using Eulerian
+              ``nu(R_{200c,phys})`` and physical ``r_delta`` (emits a
+              ``UserWarning``; see ``docs/LEGACY_PHYSICS_LEDGER.md``).
 
     Returns:
         :class:`HaloStructure` pytree containing ``(r_delta, c, r_s, nu, b_h)``.
 
     Raises:
         ValueError: If ``delta_h`` is non-finite or ``<= 0``, or if
-            ``delta_wrt`` or ``nu_def`` is invalid.
+            ``delta_wrt`` or ``halo_convention`` is invalid.
     """
     dh = _validate_positive_finite("delta_h", delta_h)
     if delta_wrt not in _VALID_DELTA_WRT:
         raise ValueError(
             f"delta_wrt must be one of {_VALID_DELTA_WRT}, got {delta_wrt!r}."
         )
-    if nu_def not in _VALID_NU_DEF:
+    if halo_convention not in _VALID_HALO_CONVENTIONS:
         raise ValueError(
-            f"nu_def must be one of {_VALID_NU_DEF}, got {nu_def!r}."
+            f"halo_convention must be one of {_VALID_HALO_CONVENTIONS}, "
+            f"got {halo_convention!r}."
         )
 
-    r200 = r_delta(grid, delta_h=dh, comoving_radius=comoving_radius)
+    is_legacy = halo_convention == "legacy_dopplercib"
+    if is_legacy:
+        warnings.warn(
+            "Using halo_convention='legacy_dopplercib' (Eulerian nu(R_200c_phys) "
+            "in DK15 and physical r_delta/r_s without (1+z), matching legacy "
+            "SatProfile / DopplerCIB commit 5ebdf04). This shrinks r_s by ~5x at "
+            "z=1 and is intended strictly for legacy regression parity; use "
+            "halo_convention='canonical' for science runs (see "
+            "docs/LEGACY_PHYSICS_LEDGER.md).",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    r200 = r_delta(grid, delta_h=dh, comoving_radius=not is_legacy)
     c = diemer_kravtsov_concentration(
         grid,
-        r200=r200,
+        r200=r200 if is_legacy else None,
         delta_h=dh,
         use_mean=use_mean_concentration,
-        nu_def=nu_def,
-        comoving_radius=comoving_radius,
+        nu_def="r_delta" if is_legacy else "lagrangian",
     )
     rs = r200 / c
     nu = peak_height_nu(grid)
@@ -608,6 +616,5 @@ def compute_halo_structure(
         delta_h=dh,
         delta_wrt=delta_wrt,
         use_mean_concentration=bool(use_mean_concentration),
-        nu_def=nu_def,
-        comoving_radius=bool(comoving_radius),
+        halo_convention=halo_convention,
     )

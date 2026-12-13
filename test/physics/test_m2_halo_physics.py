@@ -89,8 +89,7 @@ _compute_halo_structure_jit = functools.partial(
         "delta_h",
         "delta_wrt",
         "use_mean_concentration",
-        "nu_def",
-        "comoving_radius",
+        "halo_convention",
     ),
 )(compute_halo_structure)
 _sigma_R_jit = jax.jit(sigma_R)
@@ -98,7 +97,7 @@ _peak_height_nu_jit = functools.partial(jax.jit, static_argnames=("delta_c",))(
     peak_height_nu
 )
 _diemer_kravtsov_jit = functools.partial(
-    jax.jit, static_argnames=("delta_h", "use_mean", "nu_def", "comoving_radius")
+    jax.jit, static_argnames=("delta_h", "use_mean", "nu_def")
 )(diemer_kravtsov_concentration)
 _tinker10_bias_jit = functools.partial(
     jax.jit, static_argnames=("delta_h", "delta_wrt", "delta_c")
@@ -395,18 +394,30 @@ class TestLegacyAndColossusParity:
         self, request, fixture_name: str
     ):
         cosmo, grid, sat_nfw, sat_mixed = request.getfixturevalue(fixture_name)
-        struct = _compute_halo_structure_jit(
-            grid, delta_h=200.0, delta_wrt="mean", use_mean_concentration=False
-        )
+        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+            struct = compute_halo_structure(
+                grid,
+                delta_h=200.0,
+                delta_wrt="mean",
+                use_mean_concentration=False,
+                halo_convention="legacy_dopplercib",
+            )
+        assert struct.halo_convention == "legacy_dopplercib"
 
         # Lagrangian radius
         r_lag_jax = np.asarray(lagrangian_radius(grid))
         r_lag_ref = legacy_lagrangian_radius(cosmo)
         npt.assert_allclose(r_lag_jax, r_lag_ref, rtol=1e-14, atol=0.0)
 
-        # r_delta (rtol < 1e-14)
+        # Physical r_delta parity (both HaloStructure and low-level helper, rtol < 1e-14)
         r200_jax = np.asarray(struct.r_delta)
         npt.assert_allclose(r200_jax, sat_nfw.r200, rtol=1e-14, atol=0.0)
+        npt.assert_allclose(
+            np.asarray(r_delta(grid, delta_h=200.0, comoving_radius=False)),
+            sat_nfw.r200,
+            rtol=1e-14,
+            atol=0.0,
+        )
 
         # sigma_R on both 1D Lagrangian radius and 2D r_delta (rtol < 1e-11)
         sig_lag_jax = np.asarray(_sigma_R_jit(lagrangian_radius(grid), grid))
@@ -489,7 +500,14 @@ class TestLegacyAndColossusParity:
     def test_parity_with_legacy_non_default_delta_h_500(self, astro_planck18_bundle):
         cosmo, grid, _, _ = astro_planck18_bundle
         sat500 = SatProfile(cosmo, profile_type="nfw", delta_h=500)
-        struct500 = _compute_halo_structure_jit(grid, delta_h=500.0, delta_wrt="mean")
+        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+            struct500 = compute_halo_structure(
+                grid,
+                delta_h=500.0,
+                delta_wrt="mean",
+                halo_convention="legacy_dopplercib",
+            )
+        assert struct500.halo_convention == "legacy_dopplercib"
 
         npt.assert_allclose(np.asarray(struct500.r_delta), sat500.r200, rtol=1e-14)
         npt.assert_allclose(np.asarray(struct500.c), sat500.c, rtol=1e-9)
@@ -579,22 +597,14 @@ class TestLegacyAndColossusParity:
         # Evaluate over z in [0.01, 2.0] (indices 1..4 of colossus_oracle_bundle)
         z_slice = slice(1, None)
 
-        c_med_jax = np.asarray(
-            _diemer_kravtsov_jit(
-                grid, use_mean=False, nu_def="lagrangian"
-            )
-        )
-        c_mean_jax = np.asarray(
-            _diemer_kravtsov_jit(
-                grid, use_mean=True, nu_def="lagrangian"
-            )
-        )
-        struct_med = _compute_halo_structure_jit(
-            grid, use_mean_concentration=False, nu_def="lagrangian"
-        )
-        struct_mean = _compute_halo_structure_jit(
-            grid, use_mean_concentration=True, nu_def="lagrangian"
-        )
+        # Default diemer_kravtsov_concentration (nu_def="lagrangian") and default
+        # compute_halo_structure (halo_convention="canonical") match Colossus diemer15.
+        c_med_jax = np.asarray(_diemer_kravtsov_jit(grid, use_mean=False))
+        c_mean_jax = np.asarray(_diemer_kravtsov_jit(grid, use_mean=True))
+        struct_med = _compute_halo_structure_jit(grid, use_mean_concentration=False)
+        struct_mean = _compute_halo_structure_jit(grid, use_mean_concentration=True)
+        assert struct_med.halo_convention == "canonical"
+        assert struct_mean.halo_convention == "canonical"
 
         npt.assert_allclose(np.asarray(struct_med.c), c_med_jax, rtol=1e-14)
         npt.assert_allclose(np.asarray(struct_mean.c), c_mean_jax, rtol=1e-14)
@@ -635,12 +645,10 @@ class TestLegacyAndColossusParity:
         )
         npt.assert_allclose(c_legacy_jax, sat_nfw.c, rtol=1e-9, atol=0.0)
         # Confirm nu_def="r_delta" overestimates concentration relative to canonical
-        # Lagrangian nu across the grid (by ~1.7-2.5x on typical halos; smaller near
-        # the DK15 high-peak upturn at M=1e15, z=1.8).
+        # default Lagrangian nu across the grid (by ~1.7-2.5x on typical halos;
+        # smaller near the DK15 high-peak upturn at M=1e15, z=1.8).
         c_canon_leg = np.asarray(
-            diemer_kravtsov_concentration(
-                grid_leg, use_mean=False, nu_def="lagrangian"
-            )
+            diemer_kravtsov_concentration(grid_leg, use_mean=False)
         )
         assert np.all(c_legacy_jax > c_canon_leg)
         assert float(np.median(c_legacy_jax / c_canon_leg)) > 1.5
@@ -648,7 +656,7 @@ class TestLegacyAndColossusParity:
     def test_comoving_vs_physical_halo_radius_and_colossus_parity(
         self, colossus_oracle_bundle
     ):
-        """Verify comoving_radius=True scales r_delta and r_s by (1+z) and matches Colossus M_to_R."""
+        """Verify comoving_radius=True (default) scales r_delta by (1+z), matches Colossus M_to_R, and matches canonical HaloStructure."""
         cosmo, grid = colossus_oracle_bundle
         cc.setCurrent(cosmo.cosmo)
 
@@ -659,6 +667,8 @@ class TestLegacyAndColossusParity:
 
         r_phys = np.asarray(r_delta(grid, delta_h=200.0, comoving_radius=False))
         r_com = np.asarray(r_delta(grid, delta_h=200.0, comoving_radius=True))
+        r_default = np.asarray(r_delta(grid, delta_h=200.0))
+        npt.assert_allclose(r_default, r_com, rtol=0.0, atol=0.0)
         npt.assert_allclose(r_com, one_plus_z * r_phys, rtol=1e-15, atol=0.0)
 
         # Colossus mass_so.M_to_R returns physical kpc/h -> convert to physical Mpc via 1 / (1e3 * h)
@@ -672,28 +682,39 @@ class TestLegacyAndColossusParity:
         npt.assert_allclose(r_phys, r_col_phys, rtol=1e-12, atol=0.0)
         npt.assert_allclose(r_com, r_col_com, rtol=1e-12, atol=0.0)
 
-        # Under canonical nu_def="lagrangian", concentration is identical and r_s scales by (1 + z)
-        st_phys = _compute_halo_structure_jit(
-            grid, delta_h=200.0, nu_def="lagrangian", comoving_radius=False
-        )
-        st_com = _compute_halo_structure_jit(
-            grid, delta_h=200.0, nu_def="lagrangian", comoving_radius=True
-        )
+        # Default halo_convention="canonical" uses comoving r_delta and Lagrangian nu(R_L),
+        # whereas halo_convention="legacy_dopplercib" uses physical r_delta and nu(R_delta_phys).
+        st_canon = _compute_halo_structure_jit(grid, delta_h=200.0)
+        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+            st_legacy = compute_halo_structure(
+                grid, delta_h=200.0, halo_convention="legacy_dopplercib"
+            )
+        assert st_canon.halo_convention == "canonical"
+        assert st_legacy.halo_convention == "legacy_dopplercib"
+
+        npt.assert_allclose(np.asarray(st_canon.r_delta), r_com, rtol=1e-15, atol=0.0)
+        npt.assert_allclose(np.asarray(st_legacy.r_delta), r_phys, rtol=1e-15, atol=0.0)
         npt.assert_allclose(
-            np.asarray(st_com.c), np.asarray(st_phys.c), rtol=1e-15, atol=0.0
-        )
-        npt.assert_allclose(
-            np.asarray(st_com.r_delta),
-            one_plus_z * np.asarray(st_phys.r_delta),
+            np.asarray(st_canon.r_delta),
+            one_plus_z * np.asarray(st_legacy.r_delta),
             rtol=1e-14,
             atol=0.0,
         )
         npt.assert_allclose(
-            np.asarray(st_com.r_s),
-            one_plus_z * np.asarray(st_phys.r_s),
+            np.asarray(st_canon.r_s),
+            one_plus_z * (r_phys / np.asarray(st_canon.c)),
             rtol=1e-14,
             atol=0.0,
         )
+        # Peak height nu and halo bias b_h are Lagrangian in both conventions
+        npt.assert_allclose(
+            np.asarray(st_canon.nu), np.asarray(st_legacy.nu), rtol=1e-15, atol=0.0
+        )
+        npt.assert_allclose(
+            np.asarray(st_canon.b_h), np.asarray(st_legacy.b_h), rtol=1e-15, atol=0.0
+        )
+        # Canonical r_s exceeds legacy r_s everywhere (both (1+z) factor and lower c)
+        assert np.all(np.asarray(st_canon.r_s) > np.asarray(st_legacy.r_s))
 
     def test_sigma_R_reproduces_sigma8_and_colossus_sigma(
         self, colossus_oracle_bundle
@@ -1069,71 +1090,85 @@ class TestLittleHInvariance:
         sig_h = np.asarray(sigma_R(r_lag_h, grid_h))
         npt.assert_allclose(sig_h, sig_phys, rtol=1e-12, atol=0.0)
 
-        default_structs: dict[tuple[bool, str], tuple] = {}
-        for comoving_radius in (False, True):
-            for nu_def in ("r_delta", "lagrangian"):
-                for delta_wrt in ("mean", "crit"):
-                    for use_mean_c in (False, True):
-                        st_phys = compute_halo_structure(
+        default_structs: dict[str, tuple] = {}
+        for halo_convention in ("canonical", "legacy_dopplercib"):
+            for delta_wrt in ("mean", "crit"):
+                for use_mean_c in (False, True):
+                    if halo_convention == "legacy_dopplercib":
+                        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                            st_phys = compute_halo_structure(
+                                grid_phys,
+                                delta_h=200.0,
+                                delta_wrt=delta_wrt,
+                                use_mean_concentration=use_mean_c,
+                                halo_convention=halo_convention,
+                            )
+                        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                            st_h = compute_halo_structure(
+                                grid_h,
+                                delta_h=200.0,
+                                delta_wrt=delta_wrt,
+                                use_mean_concentration=use_mean_c,
+                                halo_convention=halo_convention,
+                            )
+                    else:
+                        st_phys = _compute_halo_structure_jit(
                             grid_phys,
                             delta_h=200.0,
                             delta_wrt=delta_wrt,
                             use_mean_concentration=use_mean_c,
-                            nu_def=nu_def,
-                            comoving_radius=comoving_radius,
+                            halo_convention=halo_convention,
                         )
-                        st_h = compute_halo_structure(
+                        st_h = _compute_halo_structure_jit(
                             grid_h,
                             delta_h=200.0,
                             delta_wrt=delta_wrt,
                             use_mean_concentration=use_mean_c,
-                            nu_def=nu_def,
-                            comoving_radius=comoving_radius,
+                            halo_convention=halo_convention,
                         )
-                        if delta_wrt == "mean" and not use_mean_c:
-                            default_structs[(comoving_radius, nu_def)] = (st_phys, st_h)
+                    if delta_wrt == "mean" and not use_mean_c:
+                        default_structs[halo_convention] = (st_phys, st_h)
 
-                        # Radii: r_h == r_phys * h
-                        npt.assert_allclose(
-                            np.asarray(st_h.r_delta),
-                            np.asarray(st_phys.r_delta) * h,
-                            rtol=1e-13,
-                        )
-                        npt.assert_allclose(
-                            np.asarray(st_h.r_s),
-                            np.asarray(st_phys.r_s) * h,
-                            rtol=1e-12,
-                        )
-
-                        # Dimensionless quantities invariant to < 1e-12
-                        npt.assert_allclose(
-                            np.asarray(st_h.nu), np.asarray(st_phys.nu), rtol=1e-12
-                        )
-                        npt.assert_allclose(
-                            np.asarray(st_h.c), np.asarray(st_phys.c), rtol=1e-12
-                        )
-                        npt.assert_allclose(
-                            np.asarray(st_h.b_h), np.asarray(st_phys.b_h), rtol=1e-12
-                        )
-
-        # Profiles u_nfw, u_exp, u_mixed strictly h-invariant (< 1e-12) for both radius modes
-        for comoving_radius in (False, True):
-            for nu_def in ("r_delta", "lagrangian"):
-                st_phys, st_h = default_structs[(comoving_radius, nu_def)]
-
-                for prof_name, params in (
-                    ("nfw", {"lambda_NFW": 1.0}),
-                    ("nfw", {"lambda_NFW": _ELG_MIXED_PARAMS["lambda_NFW"]}),
-                    ("exp", {"tau_exp": _ELG_MIXED_PARAMS["tau_exp"]}),
-                    ("mixed", _ELG_MIXED_PARAMS),
-                ):
-                    u_phys = np.asarray(
-                        evaluate_profile(prof_name, grid_phys, st_phys, params)
+                    # Radii: r_h == r_phys * h
+                    npt.assert_allclose(
+                        np.asarray(st_h.r_delta),
+                        np.asarray(st_phys.r_delta) * h,
+                        rtol=1e-13,
                     )
-                    u_h = np.asarray(
-                        evaluate_profile(prof_name, grid_h, st_h, params)
+                    npt.assert_allclose(
+                        np.asarray(st_h.r_s),
+                        np.asarray(st_phys.r_s) * h,
+                        rtol=1e-12,
                     )
-                    npt.assert_allclose(u_h, u_phys, rtol=1e-12, atol=1e-14)
+
+                    # Dimensionless quantities invariant to < 1e-12
+                    npt.assert_allclose(
+                        np.asarray(st_h.nu), np.asarray(st_phys.nu), rtol=1e-12
+                    )
+                    npt.assert_allclose(
+                        np.asarray(st_h.c), np.asarray(st_phys.c), rtol=1e-12
+                    )
+                    npt.assert_allclose(
+                        np.asarray(st_h.b_h), np.asarray(st_phys.b_h), rtol=1e-12
+                    )
+
+        # Profiles u_nfw, u_exp, u_mixed strictly h-invariant (< 1e-12) for both conventions
+        for halo_convention in ("canonical", "legacy_dopplercib"):
+            st_phys, st_h = default_structs[halo_convention]
+
+            for prof_name, params in (
+                ("nfw", {"lambda_NFW": 1.0}),
+                ("nfw", {"lambda_NFW": _ELG_MIXED_PARAMS["lambda_NFW"]}),
+                ("exp", {"tau_exp": _ELG_MIXED_PARAMS["tau_exp"]}),
+                ("mixed", _ELG_MIXED_PARAMS),
+            ):
+                u_phys = np.asarray(
+                    evaluate_profile(prof_name, grid_phys, st_phys, params)
+                )
+                u_h = np.asarray(
+                    evaluate_profile(prof_name, grid_h, st_h, params)
+                )
+                npt.assert_allclose(u_h, u_phys, rtol=1e-12, atol=1e-14)
 
 
 # =============================================================================
