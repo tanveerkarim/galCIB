@@ -277,15 +277,24 @@ class TestHaloStructureContract:
             s_canonical.r_s, s_canonical.r_delta / s_canonical.c, rtol=1e-14
         )
 
-        # "legacy_dopplercib" emits UserWarning on both entry points
-        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+        # "legacy_dopplercib" emits exactly one UserWarning on each entry point
+        with warnings.catch_warnings(record=True) as caught_fn:
+            warnings.simplefilter("always")
             s_legacy = compute_halo_structure(
                 synthetic_grid, halo_convention="legacy_dopplercib"
             )
-        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+        assert len(caught_fn) == 1
+        assert issubclass(caught_fn[0].category, UserWarning)
+        assert "legacy_dopplercib" in str(caught_fn[0].message)
+
+        with warnings.catch_warnings(record=True) as caught_cls:
+            warnings.simplefilter("always")
             s_cls_legacy = HaloStructure.from_cosmology_grid(
                 synthetic_grid, halo_convention="legacy_dopplercib"
             )
+        assert len(caught_cls) == 1
+        assert issubclass(caught_cls[0].category, UserWarning)
+        assert "legacy_dopplercib" in str(caught_cls[0].message)
 
         assert s_legacy.halo_convention == "legacy_dopplercib"
         assert s_cls_legacy.halo_convention == "legacy_dopplercib"
@@ -297,9 +306,10 @@ class TestHaloStructureContract:
 
         # Legacy uses physical r_delta and Eulerian DK15 concentration at r_phys
         r_phys = r_delta(synthetic_grid, delta_h=200.0, comoving_radius=False)
-        c_rdelta = diemer_kravtsov_concentration(
-            synthetic_grid, r200=r_phys, nu_def="r_delta"
-        )
+        with pytest.warns(UserWarning, match="nu_def='r_delta'"):
+            c_rdelta = diemer_kravtsov_concentration(
+                synthetic_grid, r200=r_phys, nu_def="r_delta"
+            )
         npt.assert_allclose(s_legacy.r_delta, r_phys, rtol=1e-14, atol=1e-14)
         npt.assert_allclose(s_legacy.c, c_rdelta, rtol=1e-14, atol=1e-14)
         npt.assert_allclose(s_legacy.r_s, s_legacy.r_delta / s_legacy.c, rtol=1e-14)
@@ -321,7 +331,7 @@ class TestHaloStructureContract:
         "delta_h,delta_wrt,use_mean,halo_convention",
         [
             (200.0, "mean", False, "canonical"),
-            (500.0, "crit", True, "canonical"),
+            (200.0, "crit", True, "canonical"),
             (200.0, "mean", False, "legacy_dopplercib"),
             (500.0, "crit", True, "legacy_dopplercib"),
         ],
@@ -335,7 +345,8 @@ class TestHaloStructureContract:
         halo_convention: str,
     ):
         if halo_convention == "legacy_dopplercib":
-            with pytest.warns(UserWarning, match="legacy_dopplercib"):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
                 s = compute_halo_structure(
                     synthetic_grid,
                     delta_h=delta_h,
@@ -343,6 +354,9 @@ class TestHaloStructureContract:
                     use_mean_concentration=use_mean,
                     halo_convention=halo_convention,
                 )
+            assert len(caught) == 1
+            assert issubclass(caught[0].category, UserWarning)
+            assert "legacy_dopplercib" in str(caught[0].message)
         else:
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
@@ -437,7 +451,7 @@ class TestHaloStructureContract:
         [
             {},
             {
-                "delta_h": 500.0,
+                "delta_h": 200.0,
                 "delta_wrt": "crit",
                 "use_mean_concentration": True,
                 "halo_convention": "canonical",
@@ -446,6 +460,12 @@ class TestHaloStructureContract:
                 "delta_h": 200.0,
                 "delta_wrt": "mean",
                 "use_mean_concentration": False,
+                "halo_convention": "legacy_dopplercib",
+            },
+            {
+                "delta_h": 500.0,
+                "delta_wrt": "crit",
+                "use_mean_concentration": True,
                 "halo_convention": "legacy_dopplercib",
             },
         ],
@@ -501,7 +521,17 @@ class TestHaloStructureContract:
         )
         s2 = jax.tree_util.tree_map(lambda x: x * 1.1, s1)  # same shape & static aux
         s3 = compute_halo_structure(synthetic_grid, delta_h=200.0, delta_wrt="crit")
-        s4 = compute_halo_structure(synthetic_grid, delta_h=500.0, delta_wrt="mean")
+        s4 = HaloStructure(
+            r_delta=s1.r_delta,
+            c=s1.c,
+            r_s=s1.r_s,
+            nu=s1.nu,
+            b_h=s1.b_h,
+            delta_h=500.0,
+            delta_wrt="mean",
+            use_mean_concentration=False,
+            halo_convention="canonical",
+        )
         s5 = compute_halo_structure(
             synthetic_grid,
             delta_h=200.0,
@@ -571,32 +601,50 @@ class TestHaloStructureContract:
             r_com, r_phys * (1.0 + synthetic_grid.z)[None, :], rtol=1e-14
         )
 
-        # diemer_kravtsov_concentration(grid) defaults to nu_def="lagrangian"
-        c_default = diemer_kravtsov_concentration(synthetic_grid)
-        c_lag_none = diemer_kravtsov_concentration(
-            synthetic_grid, nu_def="lagrangian"
-        )
-        c_lag_ignored_r200 = diemer_kravtsov_concentration(
-            synthetic_grid, r200=r_phys, nu_def="lagrangian"
-        )
+        # diemer_kravtsov_concentration(grid) defaults to nu_def="lagrangian" with zero warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            c_default = diemer_kravtsov_concentration(synthetic_grid)
+            c_lag_none = diemer_kravtsov_concentration(
+                synthetic_grid, nu_def="lagrangian"
+            )
+            c_lag_ignored_r200 = diemer_kravtsov_concentration(
+                synthetic_grid, r200=r_phys, nu_def="lagrangian"
+            )
+            precomputed_nu = peak_height_nu(synthetic_grid)
+            c_lag_precomputed_nu = diemer_kravtsov_concentration(
+                synthetic_grid, nu=precomputed_nu
+            )
+            c_lag_mean = diemer_kravtsov_concentration(
+                synthetic_grid, nu_def="lagrangian", use_mean=True
+            )
+            c_lag_mean_precomputed_nu = diemer_kravtsov_concentration(
+                synthetic_grid, nu=precomputed_nu, use_mean=True
+            )
         assert c_default.shape == expected_shape and c_default.dtype == jnp.float64
         assert np.all(np.isfinite(c_default))
         npt.assert_array_equal(c_default, c_lag_none)
         npt.assert_array_equal(c_lag_none, c_lag_ignored_r200)
+        npt.assert_array_equal(c_lag_precomputed_nu, c_default)
+        npt.assert_array_equal(c_lag_mean_precomputed_nu, c_lag_mean)
 
-        c_lag_mean = diemer_kravtsov_concentration(
-            synthetic_grid, nu_def="lagrangian", use_mean=True
-        )
         assert c_lag_mean.shape == expected_shape and c_lag_mean.dtype == jnp.float64
         assert not np.allclose(c_lag_mean, c_lag_none)
 
-        # nu_def="r_delta" with r200=None always uses physical r_delta(..., comoving_radius=False)
-        c_rdelta_none = diemer_kravtsov_concentration(
-            synthetic_grid, nu_def="r_delta"
-        )
-        c_rdelta_explicit = diemer_kravtsov_concentration(
-            synthetic_grid, r200=r_phys, nu_def="r_delta"
-        )
+        # Direct nu_def="r_delta" emits a UserWarning and uses physical r_delta
+        with warnings.catch_warnings(record=True) as caught_rdelta:
+            warnings.simplefilter("always")
+            c_rdelta_none = diemer_kravtsov_concentration(
+                synthetic_grid, nu_def="r_delta"
+            )
+        assert len(caught_rdelta) == 1
+        assert issubclass(caught_rdelta[0].category, UserWarning)
+        assert "nu_def='r_delta'" in str(caught_rdelta[0].message)
+
+        with pytest.warns(UserWarning, match="nu_def='r_delta'"):
+            c_rdelta_explicit = diemer_kravtsov_concentration(
+                synthetic_grid, r200=r_phys, nu_def="r_delta"
+            )
         assert (
             c_rdelta_none.shape == expected_shape
             and c_rdelta_none.dtype == jnp.float64
@@ -605,12 +653,14 @@ class TestHaloStructureContract:
 
         # Custom delta_h with nu_def="r_delta" & r200=None uses physical R_500c
         r500_phys = r_delta(synthetic_grid, delta_h=500.0, comoving_radius=False)
-        c_500_default = diemer_kravtsov_concentration(
-            synthetic_grid, delta_h=500.0, nu_def="r_delta"
-        )
-        c_500_explicit = diemer_kravtsov_concentration(
-            synthetic_grid, r200=r500_phys, nu_def="r_delta"
-        )
+        with pytest.warns(UserWarning, match="nu_def='r_delta'"):
+            c_500_default = diemer_kravtsov_concentration(
+                synthetic_grid, delta_h=500.0, nu_def="r_delta"
+            )
+        with pytest.warns(UserWarning, match="nu_def='r_delta'"):
+            c_500_explicit = diemer_kravtsov_concentration(
+                synthetic_grid, r200=r500_phys, nu_def="r_delta"
+            )
         npt.assert_allclose(c_500_default, c_500_explicit, rtol=1e-14, atol=1e-14)
 
         # comoving_radius kwarg was removed from diemer_kravtsov_concentration
@@ -661,7 +711,32 @@ class TestHaloStructureContract:
         nfw_params = {"lambda_NFW": 0.8}
         nfw_snapshot = dict(nfw_params)
         _ = nfw_profile(synthetic_grid, synthetic_structure, nfw_params)
+        _ = evaluate_profile("nfw", synthetic_grid, synthetic_structure, nfw_params)
         assert nfw_params == nfw_snapshot
+
+        # Omitting fixed params in evaluate_profile must not mutate caller's dict
+        empty_nfw: dict = {}
+        _ = evaluate_profile("nfw", synthetic_grid, synthetic_structure, empty_nfw)
+        assert empty_nfw == {}
+
+    def test_direct_halo_structure_post_init_coercion(
+        self, synthetic_structure: HaloStructure
+    ):
+        s = HaloStructure(
+            r_delta=synthetic_structure.r_delta,
+            c=synthetic_structure.c,
+            r_s=synthetic_structure.r_s,
+            nu=synthetic_structure.nu,
+            b_h=synthetic_structure.b_h,
+            delta_h=200,  # int -> float
+            delta_wrt="crit",
+            use_mean_concentration=1,  # truthy int -> bool
+            halo_convention="canonical",
+        )
+        assert isinstance(s.delta_h, float) and s.delta_h == 200.0
+        assert s.use_mean_concentration is True
+        assert s.delta_wrt == "crit"
+        assert s.halo_convention == "canonical"
 
 
 # ===========================================================================
@@ -722,13 +797,111 @@ class TestErrorHandlingAndValidation:
             with pytest.raises(ValueError, match="nu_def must be one of"):
                 diemer_kravtsov_concentration(synthetic_grid, nu_def=bad_nu_def)
 
-        for bad_dh in (0.0, -200.0, float("nan"), float("inf"), float("-inf")):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            for bad_dh in (0.0, -200.0, float("nan"), float("inf"), float("-inf")):
+                with pytest.raises(
+                    ValueError, match="delta_h must be finite and strictly positive"
+                ):
+                    diemer_kravtsov_concentration(
+                        synthetic_grid, r200=None, delta_h=bad_dh, nu_def="r_delta"
+                    )
+
+        # Precomputed nu conflicts with r200 and with nu_def="r_delta" (zero warnings)
+        precomputed_nu = peak_height_nu(synthetic_grid)
+        r_phys = r_delta(synthetic_grid, delta_h=200.0, comoving_radius=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(
+                ValueError, match="only valid when nu_def='lagrangian'"
+            ):
+                diemer_kravtsov_concentration(
+                    synthetic_grid, nu_def="r_delta", nu=precomputed_nu
+                )
+            with pytest.raises(ValueError, match="at most one of 'nu' and 'r200'"):
+                diemer_kravtsov_concentration(
+                    synthetic_grid, r200=r_phys, nu=precomputed_nu
+                )
+            with pytest.raises(ValueError, match="at most one of 'nu' and 'r200'"):
+                diemer_kravtsov_concentration(
+                    synthetic_grid,
+                    r200=r_phys,
+                    nu_def="r_delta",
+                    nu=precomputed_nu,
+                )
+
+    @pytest.mark.parametrize("bad_canonical_dh", [180.0, 200.5, 500.0, 1000.0])
+    def test_canonical_delta_h_guard_and_legacy_parity(
+        self, synthetic_grid: CosmologyGrid, bad_canonical_dh: float
+    ):
+        # Default and explicit "canonical" reject delta_h != 200.0 with zero warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            with pytest.raises(ValueError, match=r"200\.0.*like-for-like"):
+                compute_halo_structure(synthetic_grid, delta_h=bad_canonical_dh)
+            with pytest.raises(ValueError, match=r"200\.0.*like-for-like"):
+                compute_halo_structure(
+                    synthetic_grid,
+                    delta_h=bad_canonical_dh,
+                    halo_convention="canonical",
+                )
+            with pytest.raises(ValueError, match=r"200\.0.*like-for-like"):
+                HaloStructure.from_cosmology_grid(
+                    synthetic_grid, delta_h=bad_canonical_dh
+                )
+
+        # "legacy_dopplercib" still permits delta_h != 200.0 with exactly one UserWarning
+        with warnings.catch_warnings(record=True) as caught_fn:
+            warnings.simplefilter("always")
+            s_leg = compute_halo_structure(
+                synthetic_grid,
+                delta_h=bad_canonical_dh,
+                halo_convention="legacy_dopplercib",
+            )
+        assert len(caught_fn) == 1
+        assert issubclass(caught_fn[0].category, UserWarning)
+        assert s_leg.delta_h == pytest.approx(bad_canonical_dh)
+        assert s_leg.halo_convention == "legacy_dopplercib"
+        npt.assert_allclose(
+            s_leg.r_delta,
+            r_delta(synthetic_grid, delta_h=bad_canonical_dh, comoving_radius=False),
+            rtol=1e-14,
+        )
+
+        with warnings.catch_warnings(record=True) as caught_cls:
+            warnings.simplefilter("always")
+            s_leg_cls = HaloStructure.from_cosmology_grid(
+                synthetic_grid,
+                delta_h=bad_canonical_dh,
+                halo_convention="legacy_dopplercib",
+            )
+        assert len(caught_cls) == 1
+        assert issubclass(caught_cls[0].category, UserWarning)
+        assert s_leg_cls.delta_h == pytest.approx(bad_canonical_dh)
+
+    def test_direct_halo_structure_post_init_validation(
+        self, synthetic_structure: HaloStructure
+    ):
+        base = {
+            "r_delta": synthetic_structure.r_delta,
+            "c": synthetic_structure.c,
+            "r_s": synthetic_structure.r_s,
+            "nu": synthetic_structure.nu,
+            "b_h": synthetic_structure.b_h,
+        }
+        for bad_dh in (0.0, -200.0, -1e-6, float("nan"), float("inf"), float("-inf")):
             with pytest.raises(
                 ValueError, match="delta_h must be finite and strictly positive"
             ):
-                diemer_kravtsov_concentration(
-                    synthetic_grid, r200=None, delta_h=bad_dh, nu_def="r_delta"
-                )
+                HaloStructure(**base, delta_h=bad_dh)
+
+        for bad_wrt in ("vir", "200m", "MEAN", ""):
+            with pytest.raises(ValueError, match="delta_wrt must be one of"):
+                HaloStructure(**base, delta_wrt=bad_wrt)
+
+        for bad_conv in ("legacy", "dopplercib", "CANONICAL", ""):
+            with pytest.raises(ValueError, match="halo_convention must be one of"):
+                HaloStructure(**base, halo_convention=bad_conv)
 
     def test_compute_halo_structure_validation_errors(
         self, synthetic_grid: CosmologyGrid
@@ -777,6 +950,8 @@ class TestErrorHandlingAndValidation:
                     delta_h=float("nan"),
                     halo_convention="legacy_dopplercib",
                 )
+            with pytest.raises(ValueError, match=r"200\.0.*like-for-like"):
+                compute_halo_structure(synthetic_grid, delta_h=500.0)
 
     def test_sigma_R_invalid_radius_shapes(self, synthetic_grid: CosmologyGrid):
         # 0D scalar radius
@@ -828,6 +1003,204 @@ class TestErrorHandlingAndValidation:
         npt.assert_array_equal(u_none, u_one)
         npt.assert_array_equal(u_empty, u_one)
 
+    def test_evaluate_profile_static_key_validation(
+        self, synthetic_grid: CosmologyGrid, synthetic_structure: HaloStructure
+    ):
+        # 1) Unknown / typo'd keys raise KeyError
+        with pytest.raises(KeyError, match=r"Unknown parameter.*lambda_nfw"):
+            evaluate_profile(
+                "nfw", synthetic_grid, synthetic_structure, {"lambda_nfw": 0.5}
+            )
+        with pytest.raises(KeyError, match=r"Unknown parameter.*extra"):
+            evaluate_profile(
+                "nfw",
+                synthetic_grid,
+                synthetic_structure,
+                {"lambda_NFW": 1.0, "extra": 0.2},
+            )
+        with pytest.raises(KeyError, match=r"Unknown parameter.*unknown"):
+            evaluate_profile(
+                "mixed", synthetic_grid, synthetic_structure, {"unknown": 1.0}
+            )
+        with pytest.raises(KeyError, match=r"Unknown parameter.*unknown"):
+            evaluate_profile(
+                "mixed",
+                synthetic_grid,
+                synthetic_structure,
+                {**MIXED_PROFILE_SPEC.defaults(), "unknown": 1.0},
+            )
+        with pytest.raises(KeyError, match=r"Unknown parameter.*tau"):
+            evaluate_profile("exp", synthetic_grid, synthetic_structure, {"tau": 6.0})
+        with pytest.raises(KeyError, match=r"Unknown parameter.*extra"):
+            evaluate_profile(
+                "exp",
+                synthetic_grid,
+                synthetic_structure,
+                {"tau_exp": 6.0, "extra": 1.0},
+            )
+
+        # 2) Missing required non-fixed keys raise KeyError
+        with pytest.raises(KeyError, match=r"Missing required parameter.*tau_exp"):
+            evaluate_profile("exp", synthetic_grid, synthetic_structure, {})
+        with pytest.raises(KeyError, match=r"Missing required parameter"):
+            evaluate_profile("mixed", synthetic_grid, synthetic_structure, {})
+        with pytest.raises(KeyError, match=r"Missing required parameter.*lambda_NFW"):
+            evaluate_profile(
+                "mixed",
+                synthetic_grid,
+                synthetic_structure,
+                {"f_exp": 0.5, "tau_exp": 6.0},
+            )
+        with pytest.raises(KeyError, match=r"Missing required parameter.*tau_exp"):
+            evaluate_profile(
+                "mixed",
+                synthetic_grid,
+                synthetic_structure,
+                {"f_exp": 0.5, "lambda_NFW": 0.67},
+            )
+        with pytest.raises(KeyError, match=r"Missing required parameter.*f_exp"):
+            evaluate_profile(
+                "mixed",
+                synthetic_grid,
+                synthetic_structure,
+                {"tau_exp": 6.14, "lambda_NFW": 0.67},
+            )
+
+        # 3) Omitted fixed keys populate defaults cleanly under eager, jit, and grad
+        empty_params: dict = {}
+        u_empty = evaluate_profile(
+            "nfw", synthetic_grid, synthetic_structure, empty_params
+        )
+        u_none = evaluate_profile("nfw", synthetic_grid, synthetic_structure, None)
+        u_explicit = evaluate_profile(
+            "nfw", synthetic_grid, synthetic_structure, {"lambda_NFW": 1.0}
+        )
+        assert empty_params == {}  # caller dict never mutated
+        npt.assert_array_equal(u_empty, u_none)
+        npt.assert_array_equal(u_empty, u_explicit)
+
+        jit_eval = jax.jit(evaluate_profile, static_argnames=("name",))
+        u_jit_empty = jit_eval("nfw", synthetic_grid, synthetic_structure, {})
+        npt.assert_allclose(u_jit_empty, u_explicit, rtol=1e-14, atol=1e-14)
+
+        def nfw_loss_with_omitted_fixed(r_s_arr: jax.Array) -> jax.Array:
+            struct = HaloStructure(
+                r_delta=synthetic_structure.r_delta,
+                c=synthetic_structure.c,
+                r_s=r_s_arr,
+                nu=synthetic_structure.nu,
+                b_h=synthetic_structure.b_h,
+                delta_h=synthetic_structure.delta_h,
+                delta_wrt=synthetic_structure.delta_wrt,
+                use_mean_concentration=synthetic_structure.use_mean_concentration,
+                halo_convention=synthetic_structure.halo_convention,
+            )
+            return jnp.sum(evaluate_profile("nfw", synthetic_grid, struct, {}))
+
+        def nfw_loss_explicit(r_s_arr: jax.Array) -> jax.Array:
+            struct = HaloStructure(
+                r_delta=synthetic_structure.r_delta,
+                c=synthetic_structure.c,
+                r_s=r_s_arr,
+                nu=synthetic_structure.nu,
+                b_h=synthetic_structure.b_h,
+                delta_h=synthetic_structure.delta_h,
+                delta_wrt=synthetic_structure.delta_wrt,
+                use_mean_concentration=synthetic_structure.use_mean_concentration,
+                halo_convention=synthetic_structure.halo_convention,
+            )
+            return jnp.sum(
+                evaluate_profile("nfw", synthetic_grid, struct, {"lambda_NFW": 1.0})
+            )
+
+        grad_empty = jax.jit(jax.grad(nfw_loss_with_omitted_fixed))(
+            synthetic_structure.r_s
+        )
+        grad_explicit = jax.jit(jax.grad(nfw_loss_explicit))(synthetic_structure.r_s)
+        assert grad_empty.dtype == jnp.float64
+        assert np.all(np.isfinite(grad_empty))
+        npt.assert_allclose(grad_empty, grad_explicit, rtol=1e-14, atol=1e-14)
+
+        # Custom profile with 1 free + 1 fixed param: omitting fixed param works under
+        # jit & grad w.r.t. the free param, and never mutates caller's dict.
+        custom_spec = ModelSpec(
+            name="hybrid_free_fixed",
+            description="Test profile with one free and one fixed parameter.",
+            params=(
+                ParamSpec("tau_exp", default=6.14, bounds=(0.1, 50.0), fixed=False),
+                ParamSpec("scale", default=2.0, bounds=(0.1, 10.0), fixed=True),
+            ),
+        )
+        local_reg: ModelRegistry = ModelRegistry("halo_profile")
+        local_reg.register(
+            "hybrid_free_fixed",
+            lambda g, s, p: p["scale"] * exp_profile(g, s, {"tau_exp": p["tau_exp"]}),
+            custom_spec,
+        )
+        caller_free_only = {"tau_exp": jnp.asarray(5.0, dtype=jnp.float64)}
+        u_custom = evaluate_profile(
+            "hybrid_free_fixed",
+            synthetic_grid,
+            synthetic_structure,
+            caller_free_only,
+            registry=local_reg,
+        )
+        assert list(caller_free_only.keys()) == ["tau_exp"]
+        npt.assert_allclose(
+            u_custom,
+            2.0 * exp_profile(synthetic_grid, synthetic_structure, {"tau_exp": 5.0}),
+            rtol=1e-14,
+        )
+        grad_tau = jax.jit(
+            jax.grad(
+                lambda t: jnp.sum(
+                    evaluate_profile(
+                        "hybrid_free_fixed",
+                        synthetic_grid,
+                        synthetic_structure,
+                        {"tau_exp": t},
+                        registry=local_reg,
+                    )
+                )
+            )
+        )(jnp.asarray(5.0, dtype=jnp.float64))
+        assert np.isfinite(float(grad_tau))
+        assert float(grad_tau) != 0.0
+
+    def test_profile_convention_validation_errors(self):
+        k = jnp.array([0.1, 1.0], dtype=jnp.float64)
+        for bad_exp in ("rocher", "density3d", "ROCHER1D", "legacy", ""):
+            with pytest.raises(ValueError, match="exp_convention must be one of"):
+                u_exp(k, 0.2, 6.14, exp_convention=bad_exp)
+            with pytest.raises(ValueError, match="exp_convention must be one of"):
+                u_mixed(
+                    k,
+                    5.0,
+                    0.2,
+                    f_exp=0.58,
+                    tau_exp=6.14,
+                    lambda_NFW=0.67,
+                    exp_convention=bad_exp,
+                )
+
+        for bad_trunc in ("fixed_c", "legacy", "FIXED_RVIR", "rvir", ""):
+            with pytest.raises(
+                ValueError, match="truncation_convention must be one of"
+            ):
+                u_nfw(k, 5.0, 0.2, lambda_NFW=0.67, truncation_convention=bad_trunc)
+            with pytest.raises(
+                ValueError, match="truncation_convention must be one of"
+            ):
+                u_mixed(
+                    k,
+                    5.0,
+                    0.2,
+                    f_exp=0.58,
+                    tau_exp=6.14,
+                    lambda_NFW=0.67,
+                    truncation_convention=bad_trunc,
+                )
+
 
 # ===========================================================================
 # 4. HALO_PROFILE_REGISTRY, ModelSpec, Serialization & Extensibility
@@ -851,6 +1224,7 @@ class TestHaloProfileRegistryAndSpecs:
         assert NFW_PROFILE_SPEC.required_params == ("lambda_NFW",)
         assert NFW_PROFILE_SPEC.free_params == ()
         assert NFW_PROFILE_SPEC.fixed_params == ("lambda_NFW",)
+        assert NFW_PROFILE_SPEC.defaults() == {"lambda_NFW": 1.0}
         lam_nfw = NFW_PROFILE_SPEC.param_map["lambda_NFW"]
         assert lam_nfw.default == pytest.approx(1.0)
         assert lam_nfw.bounds == (0.01, 10.0)
@@ -858,31 +1232,205 @@ class TestHaloProfileRegistryAndSpecs:
         assert lam_nfw.fixed is True
         assert lam_nfw.description
 
-        # EXP spec: tau_exp free
+        # EXP spec: tau_exp free, Rocher+2023 Table 6 default = 6.14
         assert EXP_PROFILE_SPEC.required_params == ("tau_exp",)
         assert EXP_PROFILE_SPEC.free_params == ("tau_exp",)
         assert EXP_PROFILE_SPEC.fixed_params == ()
+        assert EXP_PROFILE_SPEC.defaults() == {"tau_exp": 6.14}
         tau_exp = EXP_PROFILE_SPEC.param_map["tau_exp"]
-        assert tau_exp.default == pytest.approx(5.21965594)
+        assert tau_exp.default == pytest.approx(6.14)
         assert tau_exp.bounds == (0.01, 100.0)
         assert tau_exp.units == ""
         assert tau_exp.fixed is False
         assert tau_exp.description
 
-        # MIXED spec: f_exp, tau_exp, lambda_NFW all free
+        # MIXED spec: f_exp, tau_exp, lambda_NFW all free, Rocher+2023 Table 6 defaults
         assert MIXED_PROFILE_SPEC.required_params == ("f_exp", "tau_exp", "lambda_NFW")
         assert MIXED_PROFILE_SPEC.free_params == ("f_exp", "tau_exp", "lambda_NFW")
         assert MIXED_PROFILE_SPEC.fixed_params == ()
-        assert MIXED_PROFILE_SPEC.param_map["f_exp"].default == pytest.approx(0.31701458)
+        assert MIXED_PROFILE_SPEC.defaults() == {
+            "f_exp": 0.58,
+            "tau_exp": 6.14,
+            "lambda_NFW": 0.67,
+        }
+        assert MIXED_PROFILE_SPEC.param_map["f_exp"].default == pytest.approx(0.58)
         assert MIXED_PROFILE_SPEC.param_map["f_exp"].bounds == (0.0, 1.0)
-        assert MIXED_PROFILE_SPEC.param_map["tau_exp"].default == pytest.approx(5.21965594)
+        assert MIXED_PROFILE_SPEC.param_map["tau_exp"].default == pytest.approx(6.14)
         assert MIXED_PROFILE_SPEC.param_map["tau_exp"].bounds == (0.01, 100.0)
-        assert MIXED_PROFILE_SPEC.param_map["lambda_NFW"].default == pytest.approx(0.08534324)
+        assert MIXED_PROFILE_SPEC.param_map["lambda_NFW"].default == pytest.approx(0.67)
         assert MIXED_PROFILE_SPEC.param_map["lambda_NFW"].bounds == (0.01, 10.0)
         for p in MIXED_PROFILE_SPEC.params:
             assert p.units == ""
             assert p.fixed is False
             assert p.description
+
+    def test_profile_convention_dispatch_and_forwarding(
+        self, synthetic_grid: CosmologyGrid, synthetic_structure: HaloStructure
+    ):
+        k3 = synthetic_grid.k[:, None, None]
+        c = synthetic_structure.c
+        rs = synthetic_structure.r_s
+
+        # 1) u_exp defaults to "rocher1d", supports "legacy_density3d"
+        u_exp_def = u_exp(k3, rs, 6.14)
+        u_exp_r1d = u_exp(k3, rs, 6.14, exp_convention="rocher1d")
+        u_exp_d3d = u_exp(k3, rs, 6.14, exp_convention="legacy_density3d")
+        npt.assert_array_equal(u_exp_def, u_exp_r1d)
+        assert u_exp_d3d.shape == u_exp_r1d.shape and u_exp_d3d.dtype == jnp.float64
+        assert not np.allclose(u_exp_r1d, u_exp_d3d)
+
+        # 2) u_nfw defaults to "fixed_rvir", supports "legacy_fixed_c"
+        u_nfw_def = u_nfw(k3, c, rs, lambda_NFW=0.67)
+        u_nfw_rvir = u_nfw(
+            k3, c, rs, lambda_NFW=0.67, truncation_convention="fixed_rvir"
+        )
+        u_nfw_fixc = u_nfw(
+            k3, c, rs, lambda_NFW=0.67, truncation_convention="legacy_fixed_c"
+        )
+        npt.assert_array_equal(u_nfw_def, u_nfw_rvir)
+        assert u_nfw_fixc.shape == u_nfw_rvir.shape and u_nfw_fixc.dtype == jnp.float64
+        assert not np.allclose(u_nfw_rvir, u_nfw_fixc)
+        # When lambda_NFW == 1.0, both NFW truncation conventions coincide
+        npt.assert_allclose(
+            u_nfw(k3, c, rs, lambda_NFW=1.0, truncation_convention="fixed_rvir"),
+            u_nfw(k3, c, rs, lambda_NFW=1.0, truncation_convention="legacy_fixed_c"),
+            rtol=1e-14,
+            atol=1e-14,
+        )
+
+        # 3) u_mixed defaults to ("fixed_rvir", "rocher1d") and forwards both flags
+        mix_kw = {"f_exp": 0.58, "tau_exp": 6.14, "lambda_NFW": 0.67}
+        u_mix_def = u_mixed(k3, c, rs, **mix_kw)
+        u_mix_can = u_mixed(
+            k3,
+            c,
+            rs,
+            **mix_kw,
+            truncation_convention="fixed_rvir",
+            exp_convention="rocher1d",
+        )
+        npt.assert_array_equal(u_mix_def, u_mix_can)
+        for t_conv in ("fixed_rvir", "legacy_fixed_c"):
+            for e_conv in ("rocher1d", "legacy_density3d"):
+                got = u_mixed(
+                    k3,
+                    c,
+                    rs,
+                    **mix_kw,
+                    truncation_convention=t_conv,
+                    exp_convention=e_conv,
+                )
+                expected = (1.0 - mix_kw["f_exp"]) * u_nfw(
+                    k3,
+                    c,
+                    rs,
+                    lambda_NFW=mix_kw["lambda_NFW"],
+                    truncation_convention=t_conv,
+                ) + mix_kw["f_exp"] * u_exp(
+                    k3, rs, mix_kw["tau_exp"], exp_convention=e_conv
+                )
+                npt.assert_allclose(got, expected, rtol=1e-14, atol=1e-14)
+
+        # 4) Automatic convention dispatch from HaloStructure.halo_convention
+        # Compare two structures with identical arrays differing only in halo_convention
+        s_can = synthetic_structure
+        s_leg_same_arrays = HaloStructure(
+            r_delta=s_can.r_delta,
+            c=s_can.c,
+            r_s=s_can.r_s,
+            nu=s_can.nu,
+            b_h=s_can.b_h,
+            delta_h=s_can.delta_h,
+            delta_wrt=s_can.delta_wrt,
+            use_mean_concentration=s_can.use_mean_concentration,
+            halo_convention="legacy_dopplercib",
+        )
+        with pytest.warns(UserWarning, match="legacy_dopplercib"):
+            s_leg_real = compute_halo_structure(
+                synthetic_grid, halo_convention="legacy_dopplercib"
+            )
+
+        jit_eval = jax.jit(evaluate_profile, static_argnames=("name",))
+        for struct, t_conv, e_conv in (
+            (s_can, "fixed_rvir", "rocher1d"),
+            (s_leg_same_arrays, "legacy_fixed_c", "legacy_density3d"),
+            (s_leg_real, "legacy_fixed_c", "legacy_density3d"),
+        ):
+            nfw_ref = u_nfw(
+                k3,
+                struct.c,
+                struct.r_s,
+                lambda_NFW=0.67,
+                truncation_convention=t_conv,
+            )
+            exp_ref = u_exp(k3, struct.r_s, tau_exp=6.14, exp_convention=e_conv)
+            mix_ref = u_mixed(
+                k3,
+                struct.c,
+                struct.r_s,
+                **mix_kw,
+                truncation_convention=t_conv,
+                exp_convention=e_conv,
+            )
+
+            npt.assert_array_equal(
+                nfw_profile(synthetic_grid, struct, {"lambda_NFW": 0.67}), nfw_ref
+            )
+            npt.assert_array_equal(
+                evaluate_profile("nfw", synthetic_grid, struct, {"lambda_NFW": 0.67}),
+                nfw_ref,
+            )
+            npt.assert_allclose(
+                jit_eval("nfw", synthetic_grid, struct, {"lambda_NFW": 0.67}),
+                nfw_ref,
+                rtol=1e-14,
+                atol=1e-14,
+            )
+
+            npt.assert_array_equal(
+                exp_profile(synthetic_grid, struct, {"tau_exp": 6.14}), exp_ref
+            )
+            npt.assert_array_equal(
+                evaluate_profile("exp", synthetic_grid, struct, {"tau_exp": 6.14}),
+                exp_ref,
+            )
+            npt.assert_allclose(
+                jit_eval("exp", synthetic_grid, struct, {"tau_exp": 6.14}),
+                exp_ref,
+                rtol=1e-14,
+                atol=1e-14,
+            )
+
+            npt.assert_array_equal(
+                mixed_profile(synthetic_grid, struct, mix_kw), mix_ref
+            )
+            npt.assert_array_equal(
+                evaluate_profile("mixed", synthetic_grid, struct, mix_kw), mix_ref
+            )
+            npt.assert_allclose(
+                jit_eval("mixed", synthetic_grid, struct, mix_kw),
+                mix_ref,
+                rtol=1e-14,
+                atol=1e-14,
+            )
+
+        # With identical arrays, canonical vs legacy dispatch genuinely differ
+        assert not np.allclose(
+            evaluate_profile("nfw", synthetic_grid, s_can, {"lambda_NFW": 0.67}),
+            evaluate_profile(
+                "nfw", synthetic_grid, s_leg_same_arrays, {"lambda_NFW": 0.67}
+            ),
+        )
+        assert not np.allclose(
+            evaluate_profile("exp", synthetic_grid, s_can, {"tau_exp": 6.14}),
+            evaluate_profile(
+                "exp", synthetic_grid, s_leg_same_arrays, {"tau_exp": 6.14}
+            ),
+        )
+        assert not np.allclose(
+            evaluate_profile("mixed", synthetic_grid, s_can, mix_kw),
+            evaluate_profile("mixed", synthetic_grid, s_leg_same_arrays, mix_kw),
+        )
 
     def test_profile_specs_to_vector_from_vector_roundtrips(self):
         # NFW: all-fixed by default -> empty vector, explicit name packs scalar
@@ -1083,8 +1631,9 @@ class TestJaxJitAndVmap:
         "delta_h,delta_wrt,use_mean,halo_convention",
         [
             (200.0, "mean", False, "canonical"),
-            (500.0, "crit", True, "canonical"),
+            (200.0, "crit", True, "canonical"),
             (200.0, "mean", False, "legacy_dopplercib"),
+            (500.0, "crit", True, "legacy_dopplercib"),
         ],
     )
     def test_jit_compute_halo_structure(
@@ -1157,16 +1706,32 @@ class TestJaxJitAndVmap:
         c = synthetic_structure.c
         rs = synthetic_structure.r_s
 
-        # Direct profile functions under jax.jit
+        # Direct profile functions under jax.jit (canonical and legacy conventions)
         nfw_e = u_nfw(k3, c, rs, lambda_NFW=0.4)
         nfw_j = jax.jit(u_nfw)(k3, c, rs, 0.4)
         assert nfw_j.dtype == jnp.float64
         npt.assert_allclose(nfw_j, nfw_e, rtol=1e-14, atol=1e-14)
 
+        nfw_leg_e = u_nfw(
+            k3, c, rs, lambda_NFW=0.4, truncation_convention="legacy_fixed_c"
+        )
+        nfw_leg_j = jax.jit(u_nfw, static_argnames=("truncation_convention",))(
+            k3, c, rs, 0.4, truncation_convention="legacy_fixed_c"
+        )
+        assert nfw_leg_j.dtype == jnp.float64
+        npt.assert_allclose(nfw_leg_j, nfw_leg_e, rtol=1e-14, atol=1e-14)
+
         exp_e = u_exp(k3, rs, tau_exp=4.5)
         exp_j = jax.jit(u_exp)(k3, rs, 4.5)
         assert exp_j.dtype == jnp.float64
         npt.assert_allclose(exp_j, exp_e, rtol=1e-14, atol=1e-14)
+
+        exp_leg_e = u_exp(k3, rs, tau_exp=4.5, exp_convention="legacy_density3d")
+        exp_leg_j = jax.jit(u_exp, static_argnames=("exp_convention",))(
+            k3, rs, 4.5, exp_convention="legacy_density3d"
+        )
+        assert exp_leg_j.dtype == jnp.float64
+        npt.assert_allclose(exp_leg_j, exp_leg_e, rtol=1e-14, atol=1e-14)
 
         mix_e = u_mixed(k3, c, rs, f_exp=0.35, tau_exp=4.5, lambda_NFW=0.12)
         mix_j = jax.jit(
@@ -1427,7 +1992,7 @@ class TestJaxJitAndVmap:
             abstract_custom = jax.eval_shape(
                 lambda g: compute_halo_structure(
                     g,
-                    delta_h=500.0,
+                    delta_h=200.0,
                     delta_wrt="crit",
                     use_mean_concentration=True,
                     halo_convention="canonical",
@@ -1435,7 +2000,7 @@ class TestJaxJitAndVmap:
                 synthetic_grid,
             )
         assert isinstance(abstract_custom, HaloStructure)
-        assert abstract_custom.delta_h == 500.0
+        assert abstract_custom.delta_h == 200.0
         assert abstract_custom.delta_wrt == "crit"
         assert abstract_custom.use_mean_concentration is True
         assert abstract_custom.halo_convention == "canonical"
@@ -1448,7 +2013,7 @@ class TestJaxJitAndVmap:
             abstract_legacy = jax.eval_shape(
                 lambda g: compute_halo_structure(
                     g,
-                    delta_h=200.0,
+                    delta_h=500.0,
                     delta_wrt="mean",
                     use_mean_concentration=False,
                     halo_convention="legacy_dopplercib",
@@ -1456,6 +2021,7 @@ class TestJaxJitAndVmap:
                 synthetic_grid,
             )
         assert isinstance(abstract_legacy, HaloStructure)
+        assert abstract_legacy.delta_h == 500.0
         assert abstract_legacy.halo_convention == "legacy_dopplercib"
         for leaf in jax.tree_util.tree_leaves(abstract_legacy):
             assert isinstance(leaf, jax.ShapeDtypeStruct)

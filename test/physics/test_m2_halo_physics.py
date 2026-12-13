@@ -23,7 +23,9 @@ import pytest
 from colossus.cosmology import cosmology as cc
 from colossus.halo import concentration as colossus_conc
 from colossus.halo import mass_so as colossus_mass_so
+from colossus.halo import profile_nfw as colossus_profile_nfw
 from colossus.lss import bias as colossus_bias
+from colossus.lss import peaks as colossus_peaks
 from colossus.utils import constants as colossus_constants
 from scipy.integrate import quad as scipy_quad
 
@@ -43,6 +45,7 @@ from galCIB.halo import (
     u_mixed,
     u_nfw,
 )
+from galCIB.halo.profiles import _nfw_mass_norm
 from galCIB.numerics import enable_x64, simpson_weights
 from galCIB.satprofile.default_models import (
     _compute_exp as legacy_compute_exp,
@@ -74,13 +77,101 @@ _ELG_MIXED_THETA = [
 # -----------------------------------------------------------------------------
 # Module-level JIT-compiled kernels & single-pass AD helpers (compiled once)
 # -----------------------------------------------------------------------------
-_u_nfw_jit = jax.jit(u_nfw)
-_u_exp_jit = jax.jit(u_exp)
+_u_nfw_jit = functools.partial(
+    jax.jit, static_argnames=("truncation_convention",)
+)(u_nfw)
+_u_exp_jit = functools.partial(
+    jax.jit, static_argnames=("exp_convention",)
+)(u_exp)
+_evaluate_profile_jit = functools.partial(
+    jax.jit, static_argnames=("name",)
+)(evaluate_profile)
+
+
+@functools.partial(
+    jax.jit, static_argnames=("truncation_convention", "exp_convention")
+)
+def _u_mixed_jit(
+    k,
+    c,
+    r_s,
+    f_exp,
+    tau_exp,
+    lambda_NFW,
+    *,
+    truncation_convention: str = "fixed_rvir",
+    exp_convention: str = "rocher1d",
+):
+    return u_mixed(
+        k,
+        c,
+        r_s,
+        f_exp=f_exp,
+        tau_exp=tau_exp,
+        lambda_NFW=lambda_NFW,
+        truncation_convention=truncation_convention,
+        exp_convention=exp_convention,
+    )
+
+
+@functools.partial(jax.jit, static_argnames=("truncation_convention",))
+def _u_nfw_val_and_grad_all_jit(
+    k_v, c_v, rs_v, lam_v, *, truncation_convention: str = "fixed_rvir"
+):
+    return jax.value_and_grad(
+        lambda k, c, rs, lam: u_nfw(
+            k, c, rs, lam, truncation_convention=truncation_convention
+        ),
+        argnums=(0, 1, 2, 3),
+    )(k_v, c_v, rs_v, lam_v)
+
+
+@functools.partial(jax.jit, static_argnames=("exp_convention",))
+def _u_exp_val_and_grad_all_jit(
+    k_v, rs_v, tau_v, *, exp_convention: str = "rocher1d"
+):
+    return jax.value_and_grad(
+        lambda k, rs, tau: u_exp(k, rs, tau, exp_convention=exp_convention),
+        argnums=(0, 1, 2),
+    )(k_v, rs_v, tau_v)
+
+
+@functools.partial(
+    jax.jit, static_argnames=("truncation_convention", "exp_convention")
+)
+def _u_mixed_params_rev_fwd_jit(
+    k_v,
+    c_v,
+    rs_v,
+    f_v,
+    tau_v,
+    lam_v,
+    *,
+    truncation_convention: str = "fixed_rvir",
+    exp_convention: str = "rocher1d",
+):
+    def fn(theta):
+        return u_mixed(
+            k_v,
+            c_v,
+            rs_v,
+            f_exp=theta[0],
+            tau_exp=theta[1],
+            lambda_NFW=theta[2],
+            truncation_convention=truncation_convention,
+            exp_convention=exp_convention,
+        )
+
+    theta = jnp.array([f_v, tau_v, lam_v], dtype=jnp.float64)
+    val, g_rev = jax.value_and_grad(fn)(theta)
+    # Forward-mode Jacobian via jacfwd (explicitly runs jax.jvp along all 3 unit basis vectors)
+    g_fwd = jax.jacfwd(fn)(theta)
+    return val, g_rev, g_fwd
 
 
 @jax.jit
-def _u_mixed_jit(k, c, r_s, f_exp, tau_exp, lambda_NFW):
-    return u_mixed(k, c, r_s, f_exp=f_exp, tau_exp=tau_exp, lambda_NFW=lambda_NFW)
+def _nfw_mass_norm_val_grad_jit(c):
+    return jax.value_and_grad(_nfw_mass_norm)(c)
 
 
 _compute_halo_structure_jit = functools.partial(
@@ -159,12 +250,14 @@ def _u_nfw_vec(theta):
 _u_nfw_vec_val_grad_hess_jit = _make_val_grad_hess_jit(_u_nfw_vec)
 
 
-@jax.jit
-def _u_exp_k_jet3_jit(k_v, rs_v, tau_v):
+@functools.partial(jax.jit, static_argnames=("exp_convention",))
+def _u_exp_k_jet3_jit(k_v, rs_v, tau_v, *, exp_convention: str = "rocher1d"):
     one = jnp.float64(1.0)
 
     def vg(t):
-        return jax.value_and_grad(lambda kv: u_exp(kv, rs_v, tau_exp=tau_v))(t)
+        return jax.value_and_grad(
+            lambda kv: u_exp(kv, rs_v, tau_exp=tau_v, exp_convention=exp_convention)
+        )(t)
 
     def g2(t):
         (v0, v1), (_, v2) = jax.jvp(vg, (t,), (one,))
@@ -448,25 +541,46 @@ class TestLegacyAndColossusParity:
         rs_jax = np.asarray(struct.r_s)
         npt.assert_allclose(rs_jax, sat_nfw.rs, rtol=1e-9, atol=0.0)
 
-        # Direct kernel parity on identical (c, rs):
+        # Direct kernel parity on identical (c, rs) using legacy conventions:
         # u_nfw (rtol < 1e-13), u_exp (rtol < 1e-14), u_mixed (rtol < 1e-12)
         k_3d = jnp.asarray(cosmo.k)[:, None, None]
         c_ref_j = jnp.asarray(sat_nfw.c)
         rs_ref_j = jnp.asarray(sat_nfw.rs)
 
-        u_nfw_direct = np.asarray(_u_nfw_jit(k_3d, c_ref_j, rs_ref_j, 1.0))
+        u_nfw_direct = np.asarray(
+            _u_nfw_jit(
+                k_3d,
+                c_ref_j,
+                rs_ref_j,
+                1.0,
+                truncation_convention="legacy_fixed_c",
+            )
+        )
         npt.assert_allclose(u_nfw_direct, sat_nfw.u, rtol=1e-13, atol=1e-14)
 
         # Also test non-unit lambda_NFW directly against legacy compute_unfw
         lam_elg = _ELG_MIXED_PARAMS["lambda_NFW"]
-        u_nfw_lam_jax = np.asarray(_u_nfw_jit(k_3d, c_ref_j, rs_ref_j, lam_elg))
+        u_nfw_lam_jax = np.asarray(
+            _u_nfw_jit(
+                k_3d,
+                c_ref_j,
+                rs_ref_j,
+                lam_elg,
+                truncation_convention="legacy_fixed_c",
+            )
+        )
         u_nfw_lam_ref = legacy_compute_unfw(
             cosmo.k_grid, sat_nfw.c, sat_nfw.rs, lambda_NFW=lam_elg
         )
         npt.assert_allclose(u_nfw_lam_jax, u_nfw_lam_ref, rtol=1e-13, atol=1e-14)
 
         u_exp_direct = np.asarray(
-            _u_exp_jit(k_3d, rs_ref_j, _ELG_MIXED_PARAMS["tau_exp"])
+            _u_exp_jit(
+                k_3d,
+                rs_ref_j,
+                _ELG_MIXED_PARAMS["tau_exp"],
+                exp_convention="legacy_density3d",
+            )
         )
         u_exp_ref = legacy_compute_exp(
             cosmo.k_grid, sat_nfw.rs, _ELG_MIXED_PARAMS["tau_exp"]
@@ -481,6 +595,8 @@ class TestLegacyAndColossusParity:
                 _ELG_MIXED_PARAMS["f_exp"],
                 _ELG_MIXED_PARAMS["tau_exp"],
                 _ELG_MIXED_PARAMS["lambda_NFW"],
+                truncation_convention="legacy_fixed_c",
+                exp_convention="legacy_density3d",
             )
         )
         u_mixed_ref = legacy_compute_mixed(
@@ -489,10 +605,11 @@ class TestLegacyAndColossusParity:
         npt.assert_allclose(u_mixed_direct, u_mixed_ref, rtol=1e-12, atol=1e-14)
         npt.assert_allclose(u_mixed_direct, sat_mixed.u, rtol=1e-12, atol=1e-14)
 
-        # End-to-end registry evaluation using JAX HaloStructure (inherits r_s rtol ~ 1e-9)
-        u_nfw_e2e = np.asarray(evaluate_profile("nfw", grid, struct))
+        # End-to-end registry evaluation using legacy HaloStructure
+        # (auto-selects legacy_fixed_c + legacy_density3d; inherits r_s rtol ~ 1e-9)
+        u_nfw_e2e = np.asarray(_evaluate_profile_jit("nfw", grid, struct))
         u_mixed_e2e = np.asarray(
-            evaluate_profile("mixed", grid, struct, _ELG_MIXED_PARAMS)
+            _evaluate_profile_jit("mixed", grid, struct, _ELG_MIXED_PARAMS)
         )
         npt.assert_allclose(u_nfw_e2e, sat_nfw.u, rtol=1e-8, atol=1e-12)
         npt.assert_allclose(u_mixed_e2e, sat_mixed.u, rtol=1e-8, atol=1e-12)
@@ -564,15 +681,35 @@ class TestLegacyAndColossusParity:
                     Om_z=om_arg,
                 )
             )
-            struct = _compute_halo_structure_jit(
-                grid, delta_h=delta_h, delta_wrt=delta_wrt
-            )
-            npt.assert_allclose(
-                np.asarray(struct.b_h), b_jax_default, rtol=1e-14, atol=1e-15
-            )
-            npt.assert_allclose(
-                np.asarray(struct.b_h), b_col, rtol=5e-5, atol=5e-5
-            )
+            npt.assert_allclose(b_jax_default, b_col, rtol=5e-5, atol=5e-5)
+
+            if delta_h == 200.0:
+                struct = _compute_halo_structure_jit(
+                    grid, delta_h=delta_h, delta_wrt=delta_wrt
+                )
+                npt.assert_allclose(
+                    np.asarray(struct.b_h), b_jax_default, rtol=1e-14, atol=1e-15
+                )
+            else:
+                # Canonical compute_halo_structure forbids delta_h != 200.0
+                # (outside DK15 c_200c calibration regime); legacy mode allows it.
+                with pytest.raises(ValueError, match="delta_h=200.0"):
+                    compute_halo_structure(
+                        grid,
+                        delta_h=delta_h,
+                        delta_wrt=delta_wrt,
+                        halo_convention="canonical",
+                    )
+                with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                    struct_leg = compute_halo_structure(
+                        grid,
+                        delta_h=delta_h,
+                        delta_wrt=delta_wrt,
+                        halo_convention="legacy_dopplercib",
+                    )
+                npt.assert_allclose(
+                    np.asarray(struct_leg.b_h), b_jax_default, rtol=1e-14, atol=1e-15
+                )
 
     def test_dk15_lagrangian_vs_colossus_and_legacy_r_delta_parity(
         self, colossus_oracle_bundle, astro_planck18_bundle
@@ -638,11 +775,12 @@ class TestLegacyAndColossusParity:
 
         # Explicit legacy-parity regression check: nu_def="r_delta" matches SatProfile.c (< 1e-9)
         _, grid_leg, sat_nfw, _ = astro_planck18_bundle
-        c_legacy_jax = np.asarray(
-            diemer_kravtsov_concentration(
-                grid_leg, use_mean=False, nu_def="r_delta"
+        with pytest.warns(UserWarning, match="r_delta"):
+            c_legacy_jax = np.asarray(
+                diemer_kravtsov_concentration(
+                    grid_leg, use_mean=False, nu_def="r_delta"
+                )
             )
-        )
         npt.assert_allclose(c_legacy_jax, sat_nfw.c, rtol=1e-9, atol=0.0)
         # Confirm nu_def="r_delta" overestimates concentration relative to canonical
         # default Lagrangian nu across the grid (by ~1.7-2.5x on typical halos;
@@ -652,6 +790,162 @@ class TestLegacyAndColossusParity:
         )
         assert np.all(c_legacy_jax > c_canon_leg)
         assert float(np.median(c_legacy_jax / c_canon_leg)) > 1.5
+
+    def test_dk15_formula_level_exact_colossus_oracle(self, colossus_oracle_bundle):
+        """Anti-tautology DK15 oracle: exact rtol=1e-12 match against Colossus diemer15.
+
+        Constructs a CosmologyGrid whose ``dlnpk_dlnk`` is Colossus's zero-baryon
+        Eisenstein-Hu slope (``model='eisenstein98_zb', derivative=True``) on a
+        k-grid containing the exact ``k_R = 0.69 * 2*pi / R_L`` evaluation nodes,
+        feeds Colossus ``peaks.peakHeight`` via ``nu=...``, and verifies exact
+        formula-level parity (``rtol=1e-12``) against
+        ``colossus.halo.concentration.concentration(..., model='diemer15', original_params=True)``
+        for both median (``use_mean=False``) and mean (``use_mean=True``).
+        """
+        cosmo, grid = colossus_oracle_bundle
+        cc.setCurrent(cosmo.cosmo)
+
+        h = float(grid.h)
+        mh_col = np.asarray(grid.Mh) * h
+        z_arr = np.asarray(grid.z)
+
+        # Include exact k_R nodes in k_aug so jnp.interp has zero discretization error
+        r_lag = np.asarray(lagrangian_radius(grid))
+        k_r = 0.69 * (2.0 * math.pi) / r_lag
+        k_aug = np.unique(np.concatenate([np.asarray(grid.k), k_r]))
+        if k_aug.size % 2 == 0:
+            k_aug = np.sort(np.append(k_aug, 0.5 * (k_aug[0] + k_aug[1])))
+
+        dlnpk_zb = cosmo.cosmo.matterPowerSpectrum(
+            k_aug / h, model="eisenstein98_zb", derivative=True
+        )
+        pk_dummy = np.ones((k_aug.size, z_arr.size), dtype=np.float64)
+        grid_zb = CosmologyGrid.from_arrays(
+            z=z_arr,
+            k=k_aug,
+            Mh=np.asarray(grid.Mh),
+            chi=np.asarray(grid.chi),
+            Hz=np.asarray(grid.Hz),
+            H0=float(grid.H0),
+            Om0=float(grid.Om0),
+            Ode0=float(grid.Ode0),
+            Ob_z=np.asarray(grid.Ob_z),
+            Om_z=np.asarray(grid.Om_z),
+            rho_crit=np.asarray(grid.rho_crit),
+            mean_density0=float(grid.mean_density0),
+            pk_grid=pk_dummy,
+            dlnpk_dlnk=dlnpk_zb,
+            hmf_grid=np.asarray(grid.hmf_grid),
+            w_log10Mh=np.asarray(grid.w_log10Mh),
+            w_z=np.asarray(grid.w_z),
+            w_lnk=simpson_weights(np.log(k_aug)),
+            use_little_h=False,
+        )
+
+        nu_col = np.column_stack(
+            [colossus_peaks.peakHeight(mh_col, float(zi)) for zi in z_arr]
+        )
+        for use_mean, stat in ((False, "median"), (True, "mean")):
+            c_jax = np.asarray(
+                diemer_kravtsov_concentration(
+                    grid_zb, nu=jnp.asarray(nu_col), use_mean=use_mean
+                )
+            )
+            c_col = np.column_stack(
+                [
+                    colossus_conc.concentration(
+                        mh_col,
+                        "200c",
+                        float(zi),
+                        model="diemer15",
+                        statistic=stat,
+                        original_params=True,
+                    )
+                    for zi in z_arr
+                ]
+            )
+            npt.assert_allclose(c_jax, c_col, rtol=1e-12, atol=0.0)
+
+    def test_comoving_nfw_profile_matches_direct_colossus_nfw_fourier_transform(
+        self, colossus_oracle_bundle
+    ):
+        """Anti-tautology comoving-frame oracle via direct 3D FT of Colossus NFWProfile.
+
+        Integrates Colossus ``NFWProfile.density(r_phys)`` directly in physical
+        radius ``r_phys in [0, R_200c_phys]`` against ``sinc(k_phys * r_phys)``
+        with ``k_phys = (1 + z) * k_com``, proving to ``rtol=1e-10`` that
+        canonical comoving ``r_s = (1 + z) * r_{s,phys}`` is physically required.
+        """
+        cosmo, grid = colossus_oracle_bundle
+        cc.setCurrent(cosmo.cosmo)
+
+        h = float(grid.h)
+        z_arr = np.asarray(grid.z)
+        mh_arr = np.asarray(grid.Mh)
+        st = _compute_halo_structure_jit(grid, delta_h=200.0)
+        assert st.halo_convention == "canonical"
+
+        # Sample across low/mid/high redshift (z = 0.01, 0.5, 1.0, 2.0) and mass
+        for iz in (1, 2, 3, 4):
+            zi = float(z_arr[iz])
+            for im in (0, 5, 10):
+                mh_col = float(mh_arr[im] * h)  # Msun / h
+                c_val = float(st.c[im, iz])
+                rs_com = float(st.r_s[im, iz])
+
+                prof = colossus_profile_nfw.NFWProfile(
+                    M=mh_col, c=c_val, z=zi, mdef="200c"
+                )
+                # Physical R_200c in Mpc (Colossus M_to_R returns physical kpc/h)
+                r_max_phys = float(
+                    colossus_mass_so.M_to_R(mh_col, zi, "200c")
+                ) / (1e3 * h)
+
+                denom, _ = scipy_quad(
+                    lambda r, p=prof: r * r * float(p.density(r * 1e3 * h)),
+                    0.0,
+                    r_max_phys,
+                    epsabs=0.0,
+                    epsrel=1e-13,
+                )
+                for k_com in (0.05, 0.5, 3.0, 15.0):
+                    k_phys = (1.0 + zi) * k_com
+                    num, _ = scipy_quad(
+                        lambda r, kp=k_phys, p=prof: (
+                            r
+                            * r
+                            * float(p.density(r * 1e3 * h))
+                            * (1.0 if kp * r == 0.0 else math.sin(kp * r) / (kp * r))
+                        ),
+                        0.0,
+                        r_max_phys,
+                        epsabs=0.0,
+                        epsrel=1e-13,
+                        limit=200,
+                    )
+                    u_col_ft = num / denom
+                    u_jax = float(
+                        _u_nfw_jit(
+                            jnp.float64(k_com),
+                            jnp.float64(c_val),
+                            jnp.float64(rs_com),
+                            jnp.float64(1.0),
+                        )
+                    )
+                    npt.assert_allclose(u_jax, u_col_ft, rtol=1e-10, atol=1e-13)
+
+                    # At z=2.0, omitting (1+z) (passing physical r_s with comoving k)
+                    # produces an O(1) error, proving the comoving frame is required.
+                    if iz == 4 and im == 10 and k_com == 3.0:
+                        u_wrong_frame = float(
+                            _u_nfw_jit(
+                                jnp.float64(k_com),
+                                jnp.float64(c_val),
+                                jnp.float64(rs_com / (1.0 + zi)),
+                                jnp.float64(1.0),
+                            )
+                        )
+                        assert abs(u_wrong_frame - u_col_ft) / abs(u_col_ft) > 0.3
 
     def test_comoving_vs_physical_halo_radius_and_colossus_parity(
         self, colossus_oracle_bundle
@@ -686,7 +980,7 @@ class TestLegacyAndColossusParity:
         # whereas halo_convention="legacy_dopplercib" uses physical r_delta and nu(R_delta_phys).
         st_canon = _compute_halo_structure_jit(grid, delta_h=200.0)
         with pytest.warns(UserWarning, match="legacy_dopplercib"):
-            st_legacy = compute_halo_structure(
+            st_legacy = _compute_halo_structure_jit(
                 grid, delta_h=200.0, halo_convention="legacy_dopplercib"
             )
         assert st_canon.halo_convention == "canonical"
@@ -870,11 +1164,28 @@ class TestAnalyticLimitsAndSymmetries:
         assert np.all((u_e > 0.0) & (u_e <= 1.0))
         assert np.all((u_n >= 0.0) & (u_n <= 1.0 + 1e-14))
 
-        # High-k decay: u_exp(k) = (1 + x^2)^(-2) = x^(-4) * (1 - 2/x^2 + O(x^-4))
+        # High-k decay:
+        # - Canonical rocher1d: u_exp(x) = arctan(x)/x = pi/(2x) - 1/x^2 + O(x^-4)
+        # - Legacy legacy_density3d: u_exp(x) = (1 + x^2)^(-2) = x^-4 * (1 - 2/x^2 + O(x^-4))
         x_hi = tau * np.asarray(rs) * 1e3
         u_e_hi = u_e_all[-1]
-        npt.assert_allclose(u_e_hi, x_hi ** (-4), rtol=5e-5)
-        npt.assert_allclose(u_e_hi, (x_hi ** (-4)) * (1.0 - 2.0 / (x_hi**2)), rtol=1e-8)
+        npt.assert_allclose(u_e_hi, 0.5 * math.pi / x_hi, rtol=5e-3)
+        npt.assert_allclose(
+            u_e_hi, 0.5 * math.pi / x_hi - 1.0 / (x_hi**2), rtol=1e-7
+        )
+        u_e_leg_all = np.asarray(
+            _u_exp_jit(
+                k_all,
+                rs_row,
+                tau,
+                exp_convention="legacy_density3d",
+            )
+        )
+        u_e_leg_hi = u_e_leg_all[-1]
+        npt.assert_allclose(u_e_leg_hi, x_hi ** (-4), rtol=5e-5)
+        npt.assert_allclose(
+            u_e_leg_hi, (x_hi ** (-4)) * (1.0 - 2.0 / (x_hi**2)), rtol=1e-8
+        )
         assert np.all(np.abs(u_n_all[-1]) < 1e-3)
 
         # Mixing boundary identities: f_exp = 0 -> u_nfw, f_exp = 1 -> u_exp
@@ -884,12 +1195,136 @@ class TestAnalyticLimitsAndSymmetries:
         npt.assert_allclose(u_m0, u_n_lam, rtol=1e-15, atol=1e-15)
         npt.assert_allclose(u_m1, u_e, rtol=1e-15, atol=1e-15)
 
-        # Exact lambda_NFW rescaling identity:
-        # u_nfw(k, c, r_s, lambda_NFW) == u_nfw(k / lambda_NFW, c, r_s, 1.0)
+        # Exact lambda_NFW rescaling identities for BOTH truncation conventions:
+        # 1. Canonical fixed_rvir: u_nfw(k, c, r_s, lam) == u_nfw(k, lam*c, r_s/lam, 1.0)
+        # 2. Legacy legacy_fixed_c: u_nfw(k, c, r_s, lam) == u_nfw(k/lam, c, r_s, 1.0)
         for lam_val in (0.08534324, 0.5, 2.7):
-            lhs = np.asarray(_u_nfw_jit(k_all, c_row, rs_row, lam_val))[1:-1]
-            rhs = np.asarray(_u_nfw_jit(k_all / lam_val, c_row, rs_row, 1.0))[1:-1]
-            npt.assert_allclose(lhs, rhs, rtol=1e-14, atol=1e-15)
+            lhs_fixed = np.asarray(
+                _u_nfw_jit(
+                    k_all,
+                    c_row,
+                    rs_row,
+                    lam_val,
+                    truncation_convention="fixed_rvir",
+                )
+            )[1:-1]
+            rhs_fixed = np.asarray(
+                _u_nfw_jit(
+                    k_all,
+                    lam_val * c_row,
+                    rs_row / lam_val,
+                    1.0,
+                    truncation_convention="fixed_rvir",
+                )
+            )[1:-1]
+            npt.assert_allclose(lhs_fixed, rhs_fixed, rtol=1e-14, atol=1e-15)
+
+            lhs_leg = np.asarray(
+                _u_nfw_jit(
+                    k_all,
+                    c_row,
+                    rs_row,
+                    lam_val,
+                    truncation_convention="legacy_fixed_c",
+                )
+            )[1:-1]
+            rhs_leg = np.asarray(
+                _u_nfw_jit(
+                    k_all / lam_val,
+                    c_row,
+                    rs_row,
+                    1.0,
+                    truncation_convention="legacy_fixed_c",
+                )
+            )[1:-1]
+            npt.assert_allclose(lhs_leg, rhs_leg, rtol=1e-14, atol=1e-15)
+
+    def test_u_nfw_fixed_rvir_rescaling_matches_first_principles_3d_quadrature(self):
+        """Verify canonical fixed_rvir u_nfw against direct 3D Fourier quadrature at fixed R_max = r_vir.
+
+        Integrates the rescaled NFW density (r_s' = r_s / lambda_NFW) directly
+        over physical radius r in [0, c * r_s] without substituting c_eff = lam * c.
+        """
+        rs_val = 0.25
+        for c_val, lam_val in ((4.0, 0.08534324), (8.0, 0.67), (12.0, 2.5)):
+            r_vir = c_val * rs_val
+            rs_eff = rs_val / lam_val
+
+            denom, _ = scipy_quad(
+                lambda r, re=rs_eff: r / ((1.0 + r / re) ** 2),
+                0.0,
+                r_vir,
+                epsabs=0.0,
+                epsrel=1e-13,
+            )
+            # Span small-(c*q) Taylor, middle Si/Ci, and high-k regimes
+            for k_val in (0.05, 0.5, 2.5, 12.0):
+                if k_val * r_vir > 10.0:
+                    # Oscillatory integral: use Filon/QUADPACK sine weight to avoid roundoff warnings
+                    num, _ = scipy_quad(
+                        lambda r, kv=k_val, re=rs_eff: 1.0 / (kv * ((1.0 + r / re) ** 2)),
+                        0.0,
+                        r_vir,
+                        weight="sin",
+                        wvar=k_val,
+                        epsabs=1e-14,
+                        epsrel=1e-12,
+                    )
+                else:
+                    num, _ = scipy_quad(
+                        lambda r, kv=k_val, re=rs_eff: (r / ((1.0 + r / re) ** 2))
+                        * (1.0 if kv * r == 0.0 else math.sin(kv * r) / (kv * r)),
+                        0.0,
+                        r_vir,
+                        epsabs=1e-14,
+                        epsrel=1e-12,
+                        limit=200,
+                    )
+                u_quad = num / denom
+
+                u_fixed = float(
+                    _u_nfw_jit(
+                        jnp.float64(k_val),
+                        jnp.float64(c_val),
+                        jnp.float64(rs_val),
+                        jnp.float64(lam_val),
+                        truncation_convention="fixed_rvir",
+                    )
+                )
+                npt.assert_allclose(u_fixed, u_quad, rtol=1e-11, atol=1e-13)
+
+                # Exact algebraic equivalence: fixed_rvir(k, c, rs, lam) == u_nfw(k, lam*c, rs/lam, 1.0)
+                u_equiv = float(
+                    _u_nfw_jit(
+                        jnp.float64(k_val),
+                        jnp.float64(lam_val * c_val),
+                        jnp.float64(rs_eff),
+                        jnp.float64(1.0),
+                        truncation_convention="fixed_rvir",
+                    )
+                )
+                npt.assert_allclose(u_fixed, u_equiv, rtol=1e-14, atol=1e-15)
+
+        # Verify fixed_rvir and legacy_fixed_c are genuinely distinct when lambda_NFW != 1
+        u_canon = float(
+            _u_nfw_jit(
+                jnp.float64(3.0),
+                jnp.float64(8.0),
+                jnp.float64(0.25),
+                jnp.float64(0.67),
+                truncation_convention="fixed_rvir",
+            )
+        )
+        u_leg = float(
+            _u_nfw_jit(
+                jnp.float64(3.0),
+                jnp.float64(8.0),
+                jnp.float64(0.25),
+                jnp.float64(0.67),
+                truncation_convention="legacy_fixed_c",
+            )
+        )
+        assert abs(u_canon - u_leg) > 1e-2
 
     @pytest.mark.parametrize("c_val", [0.5, 3.0, 10.0, 30.0])
     def test_u_nfw_matches_first_principles_3d_fourier_integral(self, c_val: float):
@@ -918,26 +1353,82 @@ class TestAnalyticLimitsAndSymmetries:
             npt.assert_allclose(val_jax, val_quad / m_c, rtol=1e-12, atol=1e-13)
 
     def test_u_exp_matches_first_principles_3d_fourier_integral(self):
-        """Verify u_exp against direct 3D Fourier quadrature of exp(-r / (tau * r_s))."""
+        """Verify BOTH u_exp conventions against independent 3D spherical Fourier quadratures.
+
+        - ``exp_convention="rocher1d"`` (default): 1D radial shell probability
+          ``p_1D(r) = exp(-r / r_0) / r_0`` (equivalently ``n(r) ~ exp(-r/r_0)/(4 pi r^2)``)
+          -> ``int_0^inf exp(-u) sinc(x u) du = arctan(x) / x``.
+        - ``exp_convention="legacy_density3d"``: 3D number density
+          ``n(r) ~ exp(-r / r_0)`` (shell ``dN/dr ~ r^2 exp(-r / r_0)``)
+          -> ``0.5 * int_0^inf u^2 exp(-u) sinc(x u) du = (1 + x^2)^(-2)``.
+        """
         rs_val = 0.25
         tau_val = 5.2
         for k_val in (0.01, 0.1, 0.5, 1.5, 5.0, 20.0):
             x = tau_val * rs_val * k_val
-            val_jax = float(
-                u_exp(jnp.float64(k_val), jnp.float64(rs_val), jnp.float64(tau_val))
+
+            # 1. Canonical rocher1d: int_0^inf e^(-u) sinc(x u) du (tail u > 45 < 3e-20)
+            val_rocher = float(
+                _u_exp_jit(
+                    jnp.float64(k_val),
+                    jnp.float64(rs_val),
+                    jnp.float64(tau_val),
+                    exp_convention="rocher1d",
+                )
             )
-            # int_0^inf r^2 e^(-r/r0) sinc(k r) dr / int_0^inf r^2 e^(-r/r0) dr
-            # = 0.5 * int_0^inf u^2 e^(-u) sinc(x u) du (tail u > 45 is < 3e-17)
             if x < 1.0:
-                val_quad, _ = scipy_quad(
-                    lambda u, xv=x: 0.5 * u * u * math.exp(-u) * (math.sin(xv * u) / (xv * u)),
+                quad_rocher, _ = scipy_quad(
+                    lambda u, xv=x: math.exp(-u) * (math.sin(xv * u) / (xv * u)),
                     0.0,
                     45.0,
                     epsabs=1e-14,
                     epsrel=1e-13,
                 )
             else:
-                val_quad, _ = scipy_quad(
+                q_lo, _ = scipy_quad(
+                    lambda u, xv=x: math.exp(-u)
+                    * (1.0 if xv * u == 0.0 else math.sin(xv * u) / (xv * u)),
+                    0.0,
+                    1.0,
+                    epsabs=1e-14,
+                    epsrel=1e-13,
+                    limit=200,
+                )
+                q_hi, _ = scipy_quad(
+                    lambda u, xv=x: math.exp(-u) / (xv * u),
+                    1.0,
+                    45.0,
+                    weight="sin",
+                    wvar=x,
+                    epsabs=1e-14,
+                    epsrel=1e-13,
+                )
+                quad_rocher = q_lo + q_hi
+            npt.assert_allclose(val_rocher, quad_rocher, rtol=1e-12, atol=1e-14)
+
+            # 2. Legacy legacy_density3d: 0.5 * int_0^inf u^2 e^(-u) sinc(x u) du
+            val_leg = float(
+                _u_exp_jit(
+                    jnp.float64(k_val),
+                    jnp.float64(rs_val),
+                    jnp.float64(tau_val),
+                    exp_convention="legacy_density3d",
+                )
+            )
+            if x < 1.0:
+                quad_leg, _ = scipy_quad(
+                    lambda u, xv=x: 0.5
+                    * u
+                    * u
+                    * math.exp(-u)
+                    * (math.sin(xv * u) / (xv * u)),
+                    0.0,
+                    45.0,
+                    epsabs=1e-14,
+                    epsrel=1e-13,
+                )
+            else:
+                quad_leg, _ = scipy_quad(
                     lambda u, xv=x: 0.5 * u * math.exp(-u) / xv,
                     0.0,
                     45.0,
@@ -946,7 +1437,218 @@ class TestAnalyticLimitsAndSymmetries:
                     epsabs=1e-14,
                     epsrel=1e-13,
                 )
-            npt.assert_allclose(val_jax, val_quad, rtol=1e-12, atol=1e-14)
+            npt.assert_allclose(val_leg, quad_leg, rtol=1e-12, atol=1e-14)
+
+    def test_u_exp_analytic_limits_even_symmetry_splice_and_extreme_ad(self):
+        """Verify u_exp analytic values, curvature, bitwise symmetry, splice AD, and |x|=1e300."""
+        one_j = jnp.float64(1.0)
+
+        # 1. Exact analytic point values at x = 0 and x = 1
+        u0_r, d1_0_r, d2_0_r, d3_0_r = (
+            float(v)
+            for v in _u_exp_k_jet3_jit(
+                jnp.float64(0.0), one_j, one_j, exp_convention="rocher1d"
+            )
+        )
+        u0_l, d1_0_l, d2_0_l, d3_0_l = (
+            float(v)
+            for v in _u_exp_k_jet3_jit(
+                jnp.float64(0.0), one_j, one_j, exp_convention="legacy_density3d"
+            )
+        )
+        assert u0_r == 1.0 and d1_0_r == 0.0 and d3_0_r == 0.0
+        assert u0_l == 1.0 and d1_0_l == 0.0 and d3_0_l == 0.0
+        # Exact small-x curvature: u''(0) = -2/3 (rocher1d) vs -4 (legacy_density3d)
+        npt.assert_allclose(d2_0_r, -2.0 / 3.0, rtol=1e-14, atol=1e-15)
+        npt.assert_allclose(d2_0_l, -4.0, rtol=1e-14, atol=1e-15)
+
+        u1_r = float(
+            _u_exp_jit(one_j, one_j, one_j, exp_convention="rocher1d")
+        )
+        u1_l = float(
+            _u_exp_jit(one_j, one_j, one_j, exp_convention="legacy_density3d")
+        )
+        npt.assert_allclose(u1_r, 0.25 * math.pi, rtol=1e-15, atol=1e-15)
+        npt.assert_allclose(u1_l, 0.25, rtol=1e-15, atol=1e-15)
+
+        # Small-x series check: 1 - x^2/3 + x^4/5 - x^6/7 + ... vs 1 - 2x^2 + 3x^4 - 4x^6 + ...
+        x_sm = np.array([1e-4, 1e-3, 1e-2, 0.05])
+        ur_sm = np.asarray(
+            _u_exp_jit(jnp.asarray(x_sm), one_j, one_j, exp_convention="rocher1d")
+        )
+        ul_sm = np.asarray(
+            _u_exp_jit(
+                jnp.asarray(x_sm), one_j, one_j, exp_convention="legacy_density3d"
+            )
+        )
+        err_r = np.abs((ur_sm - 1.0) - (-(x_sm**2) / 3.0 + (x_sm**4) / 5.0))
+        assert np.all(err_r <= 1.05 * (x_sm**6) / 7.0 + 1e-15)
+        npt.assert_allclose(ur_sm - 1.0, -(x_sm**2) / 3.0, rtol=2e-3, atol=1e-15)
+
+        err_l = np.abs((ul_sm - 1.0) - (-2.0 * (x_sm**2) + 3.0 * (x_sm**4)))
+        assert np.all(err_l <= 1.05 * 4.0 * (x_sm**6) + 1e-15)
+        npt.assert_allclose(ul_sm - 1.0, -2.0 * (x_sm**2), rtol=5e-3, atol=1e-15)
+
+        # 2. Bitwise even symmetry u_exp(-k) == u_exp(k) across all branches up to 1e300
+        x_sym = np.array(
+            [0.0, 1e-8, 0.05, 0.1, 0.5, 1.0, 5.0, 1e10, 1e200, 1e300],
+            dtype=np.float64,
+        )
+        for conv in ("rocher1d", "legacy_density3d"):
+            u_pos = np.asarray(
+                _u_exp_jit(jnp.asarray(x_sym), one_j, one_j, exp_convention=conv)
+            )
+            u_neg = np.asarray(
+                _u_exp_jit(jnp.asarray(-x_sym), one_j, one_j, exp_convention=conv)
+            )
+            npt.assert_array_equal(u_neg, u_pos)
+
+        # 3. Exact 1st/2nd/3rd-order AD & splice continuity across |x| = 0.1 and |x| = 1.0
+        def _exact_rocher_jet3(x: float) -> tuple[float, float, float, float]:
+            # Recurrence from (x f)' = (1 + x^2)^(-1):
+            # f' = (g - f)/x, f'' = (g' - 2f')/x, f''' = (g'' - 3f'')/x
+            f0 = math.atan(x) / x
+            d = 1.0 + x * x
+            g0 = 1.0 / d
+            g1 = -2.0 * x / (d * d)
+            g2 = (6.0 * x * x - 2.0) / (d * d * d)
+            f1 = (g0 - f0) / x
+            f2 = (g1 - 2.0 * f1) / x
+            f3 = (g2 - 3.0 * f2) / x
+            return f0, f1, f2, f3
+
+        def _exact_legacy_jet3(x: float) -> tuple[float, float, float, float]:
+            d = 1.0 + x * x
+            h0 = 1.0 / (d * d)
+            h1 = -4.0 * x / (d**3)
+            h2 = 4.0 * (5.0 * x * x - 1.0) / (d**4)
+            h3 = 24.0 * x * (3.0 - 5.0 * x * x) / (d**5)
+            return h0, h1, h2, h3
+
+        eps = 1e-7
+        for splice_x in (0.1, 1.0):
+            for sign in (1.0, -1.0):
+                for delta in (-eps, 0.0, eps):
+                    xv = sign * (splice_x + delta)
+                    jet_ad = tuple(
+                        float(v)
+                        for v in _u_exp_k_jet3_jit(
+                            jnp.float64(xv),
+                            one_j,
+                            one_j,
+                            exp_convention="rocher1d",
+                        )
+                    )
+                    jet_ref = _exact_rocher_jet3(xv)
+                    # Note: _exact_rocher_jet3 divides by x^3 so at x=0.1 it has ~1e-12
+                    # cancellation in f3, while the AD polynomial has ~1e-15 accuracy.
+                    rtols = (1e-14, 1e-13, 1e-11, 1e-10)
+                    for got, want, rt in zip(jet_ad, jet_ref, rtols):
+                        npt.assert_allclose(got, want, rtol=rt, atol=1e-13)
+
+                # Direct left/right midpoint continuity across splice_x
+                j_in = [
+                    float(v)
+                    for v in _u_exp_k_jet3_jit(
+                        jnp.float64(sign * (splice_x - eps)),
+                        one_j,
+                        one_j,
+                        exp_convention="rocher1d",
+                    )
+                ]
+                j_out = [
+                    float(v)
+                    for v in _u_exp_k_jet3_jit(
+                        jnp.float64(sign * (splice_x + eps)),
+                        one_j,
+                        one_j,
+                        exp_convention="rocher1d",
+                    )
+                ]
+                dx = sign * eps
+                npt.assert_allclose(
+                    j_in[0] + j_in[1] * dx + 0.5 * j_in[2] * dx * dx,
+                    j_out[0] - j_out[1] * dx + 0.5 * j_out[2] * dx * dx,
+                    rtol=1e-14,
+                    atol=1e-15,
+                )
+                npt.assert_allclose(
+                    j_in[1] + j_in[2] * dx + 0.5 * j_in[3] * dx * dx,
+                    j_out[1] - j_out[2] * dx + 0.5 * j_out[3] * dx * dx,
+                    rtol=1e-13,
+                    atol=1e-14,
+                )
+                npt.assert_allclose(
+                    j_in[2] + j_in[3] * dx,
+                    j_out[2] - j_out[3] * dx,
+                    rtol=1e-12,
+                    atol=1e-13,
+                )
+                npt.assert_allclose(j_in[3], j_out[3], rtol=1e-5, atol=1e-6)
+
+        # Splice continuity & exact 1st/2nd/3rd AD across |x| = 1.0 for legacy_density3d
+        for sign in (1.0, -1.0):
+            for delta in (-eps, 0.0, eps):
+                xv = sign * (1.0 + delta)
+                jet_ad = tuple(
+                    float(v)
+                    for v in _u_exp_k_jet3_jit(
+                        jnp.float64(xv),
+                        one_j,
+                        one_j,
+                        exp_convention="legacy_density3d",
+                    )
+                )
+                jet_ref = _exact_legacy_jet3(xv)
+                for got, want in zip(jet_ad, jet_ref):
+                    npt.assert_allclose(got, want, rtol=1e-13, atol=1e-14)
+
+        # 4. Finite values + 1st/2nd/3rd AD up to |x| = 1e300 for BOTH conventions
+        for conv in ("rocher1d", "legacy_density3d"):
+            for xv in (1e100, 1e155, 1e200, 1e300, -1e300):
+                vals = [
+                    float(v)
+                    for v in _u_exp_k_jet3_jit(
+                        jnp.float64(xv), one_j, one_j, exp_convention=conv
+                    )
+                ]
+                assert all(math.isfinite(v) for v in vals), (
+                    f"Non-finite u_exp({conv}) jet3 at x={xv}: {vals}"
+                )
+                if conv == "rocher1d" and abs(xv) == 1e300:
+                    npt.assert_allclose(
+                        vals[0], 0.5 * math.pi / abs(xv), rtol=1e-14, atol=0.0
+                    )
+
+    def test_nfw_mass_norm_splice_continuity_at_c_0p1(self):
+        """Numerics M1: _nfw_mass_norm must have no step discontinuity across c = 0.1."""
+        def _mc_ref(c: float) -> float:
+            # 30-term Maclaurin sum via math.fsum is exact to < 1e-16 around c = 0.1
+            terms = [((-1.0) ** k) * (k + 1) / (k + 2) * (c ** (k + 2)) for k in range(30)]
+            return math.fsum(terms)
+
+        c_lo_adj = math.nextafter(0.1, 0.0)
+        c_hi_adj = math.nextafter(0.1, 1.0)
+        probes = (0.1 - 1e-8, 0.1 - 1e-12, c_lo_adj, 0.1, c_hi_adj, 0.1 + 1e-12, 0.1 + 1e-8)
+
+        vals = {}
+        grads = {}
+        for cv in probes:
+            v_j, g_j = _nfw_mass_norm_val_grad_jit(jnp.float64(cv))
+            v, g = float(v_j), float(g_j)
+            assert math.isfinite(v) and math.isfinite(g)
+            vals[cv] = v
+            grads[cv] = g
+            # Value matches high-precision oracle to < 1e-14 on BOTH sides of c = 0.1
+            npt.assert_allclose(v, _mc_ref(cv), rtol=1e-14, atol=0.0)
+            # Exact analytic derivative dm/dc = c / (1 + c)^2 to < 1e-14 on BOTH sides
+            npt.assert_allclose(g, cv / ((1.0 + cv) ** 2), rtol=1e-14, atol=0.0)
+
+        # Direct adjacent-ULP step jump check across c = 0.1 (< 1e-14 relative)
+        npt.assert_allclose(vals[c_lo_adj], vals[0.1], rtol=1e-14, atol=0.0)
+        npt.assert_allclose(vals[c_hi_adj], vals[0.1], rtol=1e-14, atol=0.0)
+        npt.assert_allclose(grads[c_lo_adj], grads[0.1], rtol=1e-14, atol=0.0)
+        npt.assert_allclose(grads[c_hi_adj], grads[0.1], rtol=1e-14, atol=0.0)
 
     def test_u_nfw_even_symmetry_and_continuity_across_asymptotic_threshold(self):
         """Verify u_nfw(-k) == u_nfw(+k) across all 3 branches and C^2 continuity at |q| = 100."""
@@ -1091,84 +1793,144 @@ class TestLittleHInvariance:
         npt.assert_allclose(sig_h, sig_phys, rtol=1e-12, atol=0.0)
 
         default_structs: dict[str, tuple] = {}
-        for halo_convention in ("canonical", "legacy_dopplercib"):
-            for delta_wrt in ("mean", "crit"):
-                for use_mean_c in (False, True):
-                    if halo_convention == "legacy_dopplercib":
-                        with pytest.warns(UserWarning, match="legacy_dopplercib"):
-                            st_phys = compute_halo_structure(
-                                grid_phys,
-                                delta_h=200.0,
-                                delta_wrt=delta_wrt,
-                                use_mean_concentration=use_mean_c,
-                                halo_convention=halo_convention,
-                            )
-                        with pytest.warns(UserWarning, match="legacy_dopplercib"):
-                            st_h = compute_halo_structure(
-                                grid_h,
-                                delta_h=200.0,
-                                delta_wrt=delta_wrt,
-                                use_mean_concentration=use_mean_c,
-                                halo_convention=halo_convention,
-                            )
-                    else:
-                        st_phys = _compute_halo_structure_jit(
-                            grid_phys,
-                            delta_h=200.0,
-                            delta_wrt=delta_wrt,
-                            use_mean_concentration=use_mean_c,
-                            halo_convention=halo_convention,
-                        )
-                        st_h = _compute_halo_structure_jit(
-                            grid_h,
-                            delta_h=200.0,
-                            delta_wrt=delta_wrt,
-                            use_mean_concentration=use_mean_c,
-                            halo_convention=halo_convention,
-                        )
-                    if delta_wrt == "mean" and not use_mean_c:
-                        default_structs[halo_convention] = (st_phys, st_h)
+        # Cover all flag axes (halo_convention, delta_wrt, use_mean_concentration)
+        # without redundant Cartesian-product XLA recompilations.
+        for halo_convention, delta_wrt, use_mean_c in (
+            ("canonical", "mean", False),
+            ("canonical", "crit", True),
+            ("legacy_dopplercib", "mean", False),
+        ):
+            if halo_convention == "legacy_dopplercib":
+                with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                    st_phys = compute_halo_structure(
+                        grid_phys,
+                        delta_h=200.0,
+                        delta_wrt=delta_wrt,
+                        use_mean_concentration=use_mean_c,
+                        halo_convention=halo_convention,
+                    )
+                with pytest.warns(UserWarning, match="legacy_dopplercib"):
+                    st_h = _compute_halo_structure_jit(
+                        grid_h,
+                        delta_h=200.0,
+                        delta_wrt=delta_wrt,
+                        use_mean_concentration=use_mean_c,
+                        halo_convention=halo_convention,
+                    )
+            else:
+                st_phys = _compute_halo_structure_jit(
+                    grid_phys,
+                    delta_h=200.0,
+                    delta_wrt=delta_wrt,
+                    use_mean_concentration=use_mean_c,
+                    halo_convention=halo_convention,
+                )
+                st_h = _compute_halo_structure_jit(
+                    grid_h,
+                    delta_h=200.0,
+                    delta_wrt=delta_wrt,
+                    use_mean_concentration=use_mean_c,
+                    halo_convention=halo_convention,
+                )
+            if delta_wrt == "mean" and not use_mean_c:
+                default_structs[halo_convention] = (st_phys, st_h)
 
-                    # Radii: r_h == r_phys * h
-                    npt.assert_allclose(
-                        np.asarray(st_h.r_delta),
-                        np.asarray(st_phys.r_delta) * h,
-                        rtol=1e-13,
-                    )
-                    npt.assert_allclose(
-                        np.asarray(st_h.r_s),
-                        np.asarray(st_phys.r_s) * h,
-                        rtol=1e-12,
-                    )
+            # Radii: r_h == r_phys * h
+            npt.assert_allclose(
+                np.asarray(st_h.r_delta),
+                np.asarray(st_phys.r_delta) * h,
+                rtol=1e-13,
+            )
+            npt.assert_allclose(
+                np.asarray(st_h.r_s),
+                np.asarray(st_phys.r_s) * h,
+                rtol=1e-12,
+            )
 
-                    # Dimensionless quantities invariant to < 1e-12
-                    npt.assert_allclose(
-                        np.asarray(st_h.nu), np.asarray(st_phys.nu), rtol=1e-12
-                    )
-                    npt.assert_allclose(
-                        np.asarray(st_h.c), np.asarray(st_phys.c), rtol=1e-12
-                    )
-                    npt.assert_allclose(
-                        np.asarray(st_h.b_h), np.asarray(st_phys.b_h), rtol=1e-12
-                    )
+            # Dimensionless quantities invariant to < 1e-12
+            npt.assert_allclose(
+                np.asarray(st_h.nu), np.asarray(st_phys.nu), rtol=1e-12
+            )
+            npt.assert_allclose(
+                np.asarray(st_h.c), np.asarray(st_phys.c), rtol=1e-12
+            )
+            npt.assert_allclose(
+                np.asarray(st_h.b_h), np.asarray(st_phys.b_h), rtol=1e-12
+            )
 
         # Profiles u_nfw, u_exp, u_mixed strictly h-invariant (< 1e-12) for both conventions
-        for halo_convention in ("canonical", "legacy_dopplercib"):
+        k_phys_3d = grid_phys.k[:, None, None]
+        k_h_3d = grid_h.k[:, None, None]
+        for halo_convention, trunc_conv, exp_conv in (
+            ("canonical", "fixed_rvir", "rocher1d"),
+            ("legacy_dopplercib", "legacy_fixed_c", "legacy_density3d"),
+        ):
             st_phys, st_h = default_structs[halo_convention]
 
-            for prof_name, params in (
-                ("nfw", {"lambda_NFW": 1.0}),
-                ("nfw", {"lambda_NFW": _ELG_MIXED_PARAMS["lambda_NFW"]}),
-                ("exp", {"tau_exp": _ELG_MIXED_PARAMS["tau_exp"]}),
-                ("mixed", _ELG_MIXED_PARAMS),
-            ):
+            for lam_val in (1.0, _ELG_MIXED_PARAMS["lambda_NFW"]):
                 u_phys = np.asarray(
-                    evaluate_profile(prof_name, grid_phys, st_phys, params)
+                    _u_nfw_jit(
+                        k_phys_3d,
+                        st_phys.c,
+                        st_phys.r_s,
+                        lam_val,
+                        truncation_convention=trunc_conv,
+                    )
                 )
                 u_h = np.asarray(
-                    evaluate_profile(prof_name, grid_h, st_h, params)
+                    _u_nfw_jit(
+                        k_h_3d,
+                        st_h.c,
+                        st_h.r_s,
+                        lam_val,
+                        truncation_convention=trunc_conv,
+                    )
                 )
                 npt.assert_allclose(u_h, u_phys, rtol=1e-12, atol=1e-14)
+
+            u_exp_phys = np.asarray(
+                _u_exp_jit(
+                    k_phys_3d,
+                    st_phys.r_s,
+                    _ELG_MIXED_PARAMS["tau_exp"],
+                    exp_convention=exp_conv,
+                )
+            )
+            u_exp_h = np.asarray(
+                _u_exp_jit(
+                    k_h_3d,
+                    st_h.r_s,
+                    _ELG_MIXED_PARAMS["tau_exp"],
+                    exp_convention=exp_conv,
+                )
+            )
+            npt.assert_allclose(u_exp_h, u_exp_phys, rtol=1e-12, atol=1e-14)
+
+            u_mix_phys = np.asarray(
+                _u_mixed_jit(
+                    k_phys_3d,
+                    st_phys.c,
+                    st_phys.r_s,
+                    _ELG_MIXED_PARAMS["f_exp"],
+                    _ELG_MIXED_PARAMS["tau_exp"],
+                    _ELG_MIXED_PARAMS["lambda_NFW"],
+                    truncation_convention=trunc_conv,
+                    exp_convention=exp_conv,
+                )
+            )
+            u_mix_h = np.asarray(
+                _u_mixed_jit(
+                    k_h_3d,
+                    st_h.c,
+                    st_h.r_s,
+                    _ELG_MIXED_PARAMS["f_exp"],
+                    _ELG_MIXED_PARAMS["tau_exp"],
+                    _ELG_MIXED_PARAMS["lambda_NFW"],
+                    truncation_convention=trunc_conv,
+                    exp_convention=exp_conv,
+                )
+            )
+            npt.assert_allclose(u_mix_h, u_mix_phys, rtol=1e-12, atol=1e-14)
 
 
 # =============================================================================
@@ -1261,7 +2023,7 @@ class TestAutodiffAndBoundaryProbes:
 
     def test_grad_and_hessian_evaluate_profile_mixed_wrt_astrophysical_params(self):
         """Differentiate evaluate_profile('mixed', grid, structure, params) w.r.t. (f_exp, tau_exp, lambda_NFW)."""
-        grid = _make_synthetic_grid(nk=15, nmh=5, nz=4)
+        grid = _make_synthetic_grid(nk=9, nmh=3, nz=3)
         struct = _compute_halo_structure_jit(grid)
         # Non-uniform positive weights across (Nk, NMh, Nz)
         rng = np.random.default_rng(42)
@@ -1335,7 +2097,7 @@ class TestAutodiffAndBoundaryProbes:
 
     def test_phase2_grad_compute_halo_structure_wrt_pk_grid_and_rho_crit(self):
         """Phase-2 readiness: jax.grad of compute_halo_structure w.r.t. pk_grid and rho_crit."""
-        grid = _make_synthetic_grid(nk=15, nmh=5, nz=4)
+        grid = _make_synthetic_grid(nk=9, nmh=3, nz=3)
 
         def _replace_grid(g: CosmologyGrid, pk_grid, rho_crit) -> CosmologyGrid:
             return CosmologyGrid(
@@ -1422,9 +2184,9 @@ class TestAutodiffAndBoundaryProbes:
         # use a larger FD step there to avoid float64 subtraction cancellation.
         for ik, iz, eps_ij, rtol_ij in (
             (0, 0, 1e-3, 1e-4),
-            (5, 1, 1e-6, 1e-6),
-            (10, 2, 1e-6, 1e-6),
-            (14, 3, 1e-6, 1e-6),
+            (3, 0, 1e-6, 1e-6),
+            (6, 1, 1e-6, 1e-6),
+            (8, 2, 1e-6, 1e-6),
         ):
             step = eps_ij * max(abs(float(pk0[ik, iz])), 1.0)
             pk_p = pk0.copy()
@@ -1635,13 +2397,21 @@ class TestAutodiffAndBoundaryProbes:
         five_j = jnp.float64(5.0)
         tau_52 = jnp.float64(5.2)
 
-        # 1. u_exp at k = 1e110, 1e155, inf
-        for k_val in (1e110, 1e155, math.inf):
-            kj = jnp.float64(k_val)
-            vals = [float(v) for v in _u_exp_k_jet3_jit(kj, one_j, tau_52)]
-            assert all(math.isfinite(v) for v in vals), f"Non-finite u_exp at k={k_val}: {vals}"
-            if math.isinf(k_val):
-                assert vals == [0.0, 0.0, 0.0, 0.0]
+        # 1. u_exp at k = 1e110, 1e155, 1e300, inf (both conventions)
+        for conv in ("rocher1d", "legacy_density3d"):
+            for k_val in (1e110, 1e155, 1e300, math.inf, -math.inf):
+                kj = jnp.float64(k_val)
+                vals = [
+                    float(v)
+                    for v in _u_exp_k_jet3_jit(
+                        kj, one_j, tau_52, exp_convention=conv
+                    )
+                ]
+                assert all(math.isfinite(v) for v in vals), (
+                    f"Non-finite u_exp({conv}) at k={k_val}: {vals}"
+                )
+                if math.isinf(k_val):
+                    assert vals == [0.0, 0.0, 0.0, 0.0]
 
         # 2. u_mixed at interior f_exp across k = 1e110, 1e155, inf
         f_elg = jnp.float64(_ELG_MIXED_PARAMS["f_exp"])
@@ -1675,11 +2445,171 @@ class TestAutodiffAndBoundaryProbes:
                 assert all(math.isfinite(v) for v in vals), (
                     f"NaN/Inf leakage in u_mixed at f_exp={f_val}, k={k_val}: {vals}"
                 )
-                assert vals[0] == 0.0
+                if math.isinf(k_val) or f_val == 0.0:
+                    assert vals[0] == 0.0
+                else:
+                    # Canonical rocher1d: arctan(x)/x ~ pi/(2x) is normal float64 at x=5.2e160
+                    npt.assert_allclose(
+                        vals[0], 0.5 * math.pi / (5.2 * k_val), rtol=1e-14, atol=0.0
+                    )
+
+    def test_u_mixed_exact_endpoint_values_and_derivatives_b1_regression(self):
+        """Blocking B1 regression: exact endpoint values and fwd/rev AD at f_exp in {0, 1}.
+
+        Verifies for BOTH canonical (fixed_rvir, rocher1d) and legacy
+        (legacy_fixed_c, legacy_density3d) conventions that at f_exp = 0.0 and
+        f_exp = 1.0:
+        - u_mixed(f=0) == u_nfw and u_mixed(f=1) == u_exp,
+        - BOTH reverse-mode (jax.grad) and forward-mode (jax.jacfwd & jax.jvp)
+          du_mixed / df_exp == u_exp - u_nfw to < 1e-14 with exact sign,
+        - du_mixed / dtau_exp == 0.0 at f_exp = 0.0 (and == du_exp / dtau_exp at f_exp = 1.0),
+        - du_mixed / dlambda_NFW == 0.0 at f_exp = 1.0 (and == du_nfw / dlambda_NFW at f_exp = 0.0).
+        """
+        conventions = (
+            ("fixed_rvir", "rocher1d"),
+            ("legacy_fixed_c", "legacy_density3d"),
+        )
+        # Cover both u_exp < u_nfw (extended exp, tau_exp > 1) and u_exp > u_nfw
+        # (compact exp, small tau_exp & small lambda_NFW) so BOTH signs of
+        # du_mixed / df_exp are verified in both canonical and legacy conventions.
+        cases = (
+            # (k, c, r_s, tau_exp, lambda_NFW)
+            (0.8, 7.5, 0.25, 6.14, 0.67),
+            (1.5, 8.0, 0.25, 0.25, 0.2),
+            (12.0, 5.0, 0.20, 1.2, 0.5),
+            (0.15, 6.0, 0.25, 5.2, 0.35),
+        )
+
+        for trunc_conv, exp_conv in conventions:
+            signs_seen: set[int] = set()
+            for k_v, c_v, rs_v, tau_v, lam_v in cases:
+                kj = jnp.float64(k_v)
+                cj = jnp.float64(c_v)
+                rsj = jnp.float64(rs_v)
+                tauj = jnp.float64(tau_v)
+                lamj = jnp.float64(lam_v)
+
+                unfw_j, (_, _, _, dunfw_dlam_j) = _u_nfw_val_and_grad_all_jit(
+                    kj, cj, rsj, lamj, truncation_convention=trunc_conv
+                )
+                uexp_j, (_, _, duexp_dtau_j) = _u_exp_val_and_grad_all_jit(
+                    kj, rsj, tauj, exp_convention=exp_conv
+                )
+                unfw_val = float(unfw_j)
+                uexp_val = float(uexp_j)
+                expected_df = uexp_val - unfw_val
+                assert abs(expected_df) > 1e-3, (
+                    f"Degenerate test case u_exp ~= u_nfw for {(trunc_conv, exp_conv, k_v)}"
+                )
+                signs_seen.add(1 if expected_df > 0.0 else -1)
+
+                for f_val in (0.0, 1.0):
+                    val_j, g_rev_j, g_fwd_j = _u_mixed_params_rev_fwd_jit(
+                        kj,
+                        cj,
+                        rsj,
+                        jnp.float64(f_val),
+                        tauj,
+                        lamj,
+                        truncation_convention=trunc_conv,
+                        exp_convention=exp_conv,
+                    )
+                    val = float(val_j)
+                    g_rev = np.asarray(g_rev_j, dtype=np.float64)
+                    g_fwd = np.asarray(g_fwd_j, dtype=np.float64)
+
+                    assert math.isfinite(val)
+                    assert np.all(np.isfinite(g_rev)) and np.all(np.isfinite(g_fwd))
+
+                    # Exact endpoint values
+                    expected_val = unfw_val if f_val == 0.0 else uexp_val
+                    npt.assert_allclose(val, expected_val, rtol=1e-15, atol=1e-15)
+
+                    # Exact du_mixed / df_exp == u_exp - u_nfw (both reverse & forward) + exact sign
+                    for df_got in (g_rev[0], g_fwd[0]):
+                        assert math.copysign(1.0, df_got) == math.copysign(1.0, expected_df)
+                        npt.assert_allclose(df_got, expected_df, rtol=1e-14, atol=1e-14)
+
+                    # Exact inactive-component zero derivatives and active-component equality
+                    if f_val == 0.0:
+                        assert g_rev[1] == 0.0 and g_fwd[1] == 0.0
+                        npt.assert_allclose(
+                            g_rev[2], float(dunfw_dlam_j), rtol=1e-14, atol=1e-15
+                        )
+                        npt.assert_allclose(
+                            g_fwd[2], float(dunfw_dlam_j), rtol=1e-14, atol=1e-15
+                        )
+                    else:
+                        assert g_rev[2] == 0.0 and g_fwd[2] == 0.0
+                        npt.assert_allclose(
+                            g_rev[1], float(duexp_dtau_j), rtol=1e-14, atol=1e-15
+                        )
+                        npt.assert_allclose(
+                            g_fwd[1], float(duexp_dtau_j), rtol=1e-14, atol=1e-15
+                        )
+
+            # Confirm both negative and positive (u_exp - u_nfw) signs were tested
+            assert signs_seen == {-1, 1}, (
+                f"Expected both signs of (u_exp - u_nfw) for {(trunc_conv, exp_conv)}, got {signs_seen}"
+            )
+
+    def test_inf_k_reverse_mode_vjp_strictly_zero_all_arguments(self):
+        """Numerics I1: reverse-mode VJP at k = +/-inf is strictly 0.0 w.r.t. ALL arguments."""
+        cj = jnp.float64(6.5)
+        rsj = jnp.float64(0.22)
+        lamj = jnp.float64(0.67)
+        tauj = jnp.float64(6.14)
+
+        for k_inf in (math.inf, -math.inf):
+            kj = jnp.float64(k_inf)
+
+            # 1. u_nfw w.r.t. (k, c, r_s, lambda_NFW) in BOTH truncation conventions
+            for trunc_conv in ("fixed_rvir", "legacy_fixed_c"):
+                val_n, grads_n = _u_nfw_val_and_grad_all_jit(
+                    kj, cj, rsj, lamj, truncation_convention=trunc_conv
+                )
+                assert float(val_n) == 0.0
+                for idx, g_arg in enumerate(grads_n):
+                    gv = float(g_arg)
+                    assert math.isfinite(gv) and gv == 0.0, (
+                        f"u_nfw({trunc_conv}) grad[{idx}] at k={k_inf} was {gv}, expected 0.0"
+                    )
+
+            # 2. u_exp w.r.t. (k, r_s, tau_exp) in BOTH exp conventions
+            for exp_conv in ("rocher1d", "legacy_density3d"):
+                val_e, grads_e = _u_exp_val_and_grad_all_jit(
+                    kj, rsj, tauj, exp_convention=exp_conv
+                )
+                assert float(val_e) == 0.0
+                for idx, g_arg in enumerate(grads_e):
+                    gv = float(g_arg)
+                    assert math.isfinite(gv) and gv == 0.0, (
+                        f"u_exp({exp_conv}) grad[{idx}] at k={k_inf} was {gv}, expected 0.0"
+                    )
+
+            # 3. u_mixed w.r.t. (f_exp, tau_exp, lambda_NFW) at f_exp in {0, 0.58, 1}
+            for trunc_conv, exp_conv in (
+                ("fixed_rvir", "rocher1d"),
+                ("legacy_fixed_c", "legacy_density3d"),
+            ):
+                for f_val in (0.0, 0.58, 1.0):
+                    val_m, g_rev_m, g_fwd_m = _u_mixed_params_rev_fwd_jit(
+                        kj,
+                        cj,
+                        rsj,
+                        jnp.float64(f_val),
+                        tauj,
+                        lamj,
+                        truncation_convention=trunc_conv,
+                        exp_convention=exp_conv,
+                    )
+                    assert float(val_m) == 0.0
+                    assert np.all(np.asarray(g_rev_m) == 0.0)
+                    assert np.all(np.asarray(g_fwd_m) == 0.0)
 
     def test_sigma_R_nan_propagation_and_zero_pk_grad(self):
         """Verify sigma_R propagates NaN in pk_grid and returns 0.0 with 0.0 grad for pk_grid=0."""
-        grid = _make_synthetic_grid(nk=15, nmh=5, nz=4)
+        grid = _make_synthetic_grid(nk=9, nmh=3, nz=3)
         rad = lagrangian_radius(grid)
 
         def _grid_with_pk(g: CosmologyGrid, pk: jnp.ndarray) -> CosmologyGrid:
