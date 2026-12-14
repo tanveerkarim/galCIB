@@ -1034,8 +1034,15 @@ class TestCosmologyGrid:
             "rho_crit": (3,),
             "mean_density0": (),
             "pk_grid": (5, 3),
-            "dlnpk_dlnk": (5,),
+            "pk_cb_grid": (5, 3),
+            "dlnpk_dlnk": (5, 3),
             "hmf_grid": (4, 3),
+            "Ocb0": (),
+            "Onu0": (),
+            "Ocb_z": (3,),
+            "Onu_z": (3,),
+            "mean_cb_density0": (),
+            "mnu": (),
             "w_log10Mh": (4,),
             "w_z": (3,),
             "w_lnk": (5,),
@@ -1179,9 +1186,9 @@ class TestCosmologyGrid:
     ):
         g = synthetic_cosmo_grid
 
-        # Flatten / unflatten preserves all 22 leaves and static aux metadata
+        # Flatten / unflatten preserves all 29 leaves and static aux metadata
         leaves, treedef = jax.tree_util.tree_flatten(g)
-        assert len(leaves) == 22
+        assert len(leaves) == 29
         restored = jax.tree_util.tree_unflatten(treedef, leaves)
         assert isinstance(restored, CosmologyGrid)
         assert restored.use_little_h == g.use_little_h

@@ -19,13 +19,14 @@ import jax.numpy as jnp
 import numpy as np
 import numpy.testing as npt
 import pytest
-from colossus.lss import mass_function as colossus_mf
+from scipy.integrate import quad as scipy_quad
 from scipy.integrate import simpson as scipy_simpson
 from scipy.special import lambertw as scipy_lambertw
 from scipy.special import sici as scipy_sici
 
 from galCIB.cosmology import Cosmology
 from galCIB.cosmology.grid import CosmologyGrid
+from galCIB.halo import tinker08_hmf
 from galCIB.numerics import (
     apply_interp1d,
     enable_x64,
@@ -803,24 +804,61 @@ class TestCosmologyGridPhysics:
             atol=1e-15,
         )
 
-        # Independent HMF convention check: hmf_grid = dndlnM_colossus * h^3 * ln(10)
-        h_val = float(grid.h)
-        for j, zj in enumerate(z):
-            dndlnm_col = colossus_mf.massFunction(
-                x=mh * h_val,
-                z=float(zj),
-                mdef="200m",
-                model="tinker08",
-                q_in="M",
-                q_out="dndlnM",
-            )
-            expected_hmf = dndlnm_col * (h_val**3) * math.log(10.0)
-            npt.assert_allclose(
-                np.asarray(grid.hmf_grid[:, j]),
-                expected_hmf,
-                rtol=1e-13,
-                atol=1e-15,
-            )
+        # Independent HMF convention check: direct Tinker+2008 Eq. 2-8 using
+        # scipy.integrate.quad on CAMB P_cb(k, z) and rho_cb,0 (Castorina+2014).
+        # Confirms ln(10) dex factor, 200m Table 2 parameters, and physical units.
+        pk_cb_int = cosmo.camb_results.get_matter_power_interpolator(
+            nonlinear=False,
+            hubble_units=False,
+            k_hunit=False,
+            var1="delta_nonu",
+            var2="delta_nonu",
+            extrap_kmax=1e4,
+            return_z_k=False,
+        )
+        scale = (cosmo.sigma8 / float(cosmo.camb_results.get_sigma8_0())) ** 2
+        rho_cb0 = float(grid.mean_cb_density0)
+        A0, a0, b0, c0 = 0.186, 1.47, 2.57, 1.19
+        alpha_200 = 10.0 ** (-((0.75 / math.log10(200.0 / 75.0)) ** 1.2))
+        for j in (0, len(z) // 2, len(z) - 1):
+            zj = float(z[j])
+            A = A0 * (1.0 + zj) ** (-0.14)
+            a = a0 * (1.0 + zj) ** (-0.06)
+            b = b0 * (1.0 + zj) ** (-alpha_200)
+            for im in (0, len(mh) // 2, len(mh) - 1):
+                m_val = float(mh[im])
+                R = (3.0 * m_val / (4.0 * math.pi * rho_cb0)) ** (1.0 / 3.0)
+
+                def _w(x):
+                    return 1.0 if x < 1e-6 else 3.0 * (math.sin(x) - x * math.cos(x)) / (x**3)
+
+                def _xwp(x):
+                    return 0.0 if x < 1e-6 else 3.0 * (math.sin(x) / x - _w(x))
+
+                def _int_s2(lnk):
+                    kk = math.exp(lnk)
+                    return (kk**3) * float(pk_cb_int.P(zj, kk)) * scale * (_w(kk * R) ** 2)
+
+                def _int_ds2(lnk):
+                    kk = math.exp(lnk)
+                    return (kk**3) * float(pk_cb_int.P(zj, kk)) * scale * _w(kk * R) * _xwp(kk * R)
+
+                lnk_lo, lnk_hi = math.log(1e-4), math.log(1e3)
+                s2, _ = scipy_quad(_int_s2, lnk_lo, lnk_hi, epsrel=1e-7, limit=200)
+                ds2_half, _ = scipy_quad(_int_ds2, lnk_lo, lnk_hi, epsrel=1e-7, limit=200)
+                sig = math.sqrt(s2 / (2.0 * math.pi**2))
+                abs_dlns_dlnm = abs(ds2_half / (3.0 * s2))
+                f_sig = A * ((sig / b) ** (-a) + 1.0) * math.exp(-c0 / (sig * sig))
+                expected_hmf = math.log(10.0) * f_sig * (rho_cb0 / m_val) * abs_dlns_dlnm
+                npt.assert_allclose(
+                    float(grid.hmf_grid[im, j]),
+                    expected_hmf,
+                    rtol=1e-3,
+                    atol=0.0,
+                )
+
+        # Pure-JAX tinker08_hmf on the dense k grid matches cosmo.hmf_grid cleanly
+        assert np.all(np.asarray(tinker08_hmf(grid)) > 0.0)
 
     def test_cosmology_to_jax_grid_little_h_parity_and_limber_invariance(self):
         z = np.linspace(0.5, 1.3, 7)

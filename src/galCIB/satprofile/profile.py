@@ -3,8 +3,7 @@ Contains class that handles inverse Fourier Transform
 of the satellite profile inside the halo.
 """
 
-import numpy as np 
-from colossus.lss import bias
+import numpy as np
 import warnings
 
 from .default_models import compute_unfw, compute_nfw_exp_mixed
@@ -87,15 +86,7 @@ class SatProfile:
         self.theta = theta
         self._cache_params()
         self.u = self._compute_u_profile()
-        
-    # def _compute_halo_bias(self, model=None):
-    #     """
-    #     Returns halo bias using colossus; defaults to Tinker10
-    #     """
-        
-    #     self.hbias = bias.haloBiasFromNu(self.nu, self.z, mdef='200m')
-        
-        
+
     def _compute_bnu(self):
         """
         Returns halo bias based on Tinker+2010.
