@@ -696,19 +696,19 @@ class TestAnalyticIdentitiesAndLimits:
             )
             return np.asarray(pair_int / (nbar * nbar))
 
-        # --- Volume element & round-trip identities (< 1e-15) ---
+        # --- Volume element & round-trip identities (< 1e-14) ---
         sr_expected = (math.pi / 180.0) ** 2
         npt.assert_allclose(SR_PER_DEG2, sr_expected, rtol=1e-15)
         dv_deg2 = comoving_volume_per_z_deg2(grid)
         dv_ref = sr_expected * (np.asarray(grid.chi) ** 2) * np.asarray(grid.dchi_dz)
-        npt.assert_allclose(np.asarray(dv_deg2), dv_ref, rtol=1e-15)
+        npt.assert_allclose(np.asarray(dv_deg2), dv_ref, rtol=1e-14)
 
         nbar_vec = jnp.array([2.0e-4, 3.5e-4, 5.0e-4, 1.8e-4], dtype=jnp.float64)
         dndz_from_nbar = dndz_per_deg2_from_nbar(grid, nbar_vec)
         nbar_rt = nbar_from_dndz_per_deg2(grid, dndz_per_deg2=dndz_from_nbar)
-        npt.assert_allclose(np.asarray(nbar_rt), np.asarray(nbar_vec), rtol=1e-15)
+        npt.assert_allclose(np.asarray(nbar_rt), np.asarray(nbar_vec), rtol=1e-14)
         dndz_rt = dndz_per_deg2_from_nbar(grid, nbar_rt)
-        npt.assert_allclose(np.asarray(dndz_rt), np.asarray(dndz_from_nbar), rtol=1e-15)
+        npt.assert_allclose(np.asarray(dndz_rt), np.asarray(dndz_from_nbar), rtol=1e-14)
 
         # Equivalent (dndz_per_deg2_normed, Ntot_deg2) round-trip (properly normalized p(z))
         pz_profile = jnp.array([0.45, 0.95, 1.10, 0.55], dtype=jnp.float64)
@@ -721,7 +721,7 @@ class TestAnalyticIdentitiesAndLimits:
                     grid, dndz_per_deg2_normed=pz_profile, Ntot_deg2=ntot_deg2
                 )
             ),
-            rtol=1e-15,
+            rtol=1e-14,
         )
         npt.assert_allclose(
             np.asarray(
@@ -733,7 +733,7 @@ class TestAnalyticIdentitiesAndLimits:
                 )
             ),
             np.asarray(dndz_direct),
-            rtol=1e-15,
+            rtol=1e-14,
         )
 
         # --- Part A: Composed normalize_occupation_to_dndz(grid, evaluate_hod(...)) ---
@@ -812,10 +812,10 @@ class TestAnalyticIdentitiesAndLimits:
             )
             # Exact equivalence between dndz_per_deg2 = p * Ntot and (p, Ntot)
             npt.assert_allclose(
-                np.asarray(occ_dir.ncen), np.asarray(occ_nrm.ncen), rtol=1e-15
+                np.asarray(occ_dir.ncen), np.asarray(occ_nrm.ncen), rtol=1e-14
             )
             npt.assert_allclose(
-                np.asarray(occ_dir.nsat), np.asarray(occ_nrm.nsat), rtol=1e-15
+                np.asarray(occ_dir.nsat), np.asarray(occ_nrm.nsat), rtol=1e-14
             )
 
             # First-principles integral identity:
@@ -1376,20 +1376,21 @@ class TestPhysicalBenchmarksAndHInvariance:
         assert float(grid.z[iz]) == pytest.approx(1.1, abs=1e-12)
 
         # Individual functions must agree with 5-field galaxy_summary to machine precision
+        # (1e-14 allows ~5-ULP FMA/SIMD reduction differences between eager and XLA JIT)
         npt.assert_allclose(
-            np.asarray(galaxy_dndz_per_deg2(grid, occ)), dndz, rtol=1e-15
+            np.asarray(galaxy_dndz_per_deg2(grid, occ)), dndz, rtol=1e-14
         )
         npt.assert_allclose(
-            np.asarray(galaxy_number_density(grid, occ)), nbar, rtol=1e-15
+            np.asarray(galaxy_number_density(grid, occ)), nbar, rtol=1e-14
         )
         npt.assert_allclose(
-            np.asarray(effective_galaxy_bias(grid, struct, occ)), beff, rtol=1e-15
+            np.asarray(effective_galaxy_bias(grid, struct, occ)), beff, rtol=1e-14
         )
         npt.assert_allclose(
-            np.asarray(satellite_fraction(grid, occ)), fsat, rtol=1e-15
+            np.asarray(satellite_fraction(grid, occ)), fsat, rtol=1e-14
         )
         npt.assert_allclose(
-            np.asarray(mean_halo_mass(grid, occ)), np.asarray(summ.mean_Mh), rtol=1e-15
+            np.asarray(mean_halo_mass(grid, occ)), np.asarray(summ.mean_Mh), rtol=1e-14
         )
 
         # Pin angular dn/(dz ddeg^2) and 3D nbar_g(z) tightly to Rocher+2023 density
@@ -1472,7 +1473,7 @@ class TestPhysicalBenchmarksAndHInvariance:
         npt.assert_allclose(
             np.asarray(sz.dndz_per_deg2),
             np.asarray(dndz_per_deg2_from_nbar(grid, sz.nbar_g)),
-            rtol=1e-15,
+            rtol=1e-14,
         )
         assert np.all(nbar_z > 0.0)
         assert np.all(np.diff(beff_z) > 0.0)
@@ -1526,13 +1527,13 @@ class TestPhysicalBenchmarksAndHInvariance:
         assert np.all((mean_mh_np >= mh_np[0]) & (mean_mh_np <= mh_np[-1]))
 
         # 4. k -> 0 2-halo consistency: I_g(k -> 0, z) / nbar_g(z) == b_eff(z)
-        # Exact k = 0 (u == 1): machine precision
+        # Exact k = 0 (u == 1): machine precision (eager vs JIT Simpson reduction)
         ig_k0 = simpson_integrate(
             grid.hmf_grid * struct.b_h * (occ.ncen + occ.nsat),
             grid.w_log10Mh,
             axis=0,
         )
-        npt.assert_allclose(np.asarray(ig_k0 / summ.nbar_g), beff_np, rtol=1e-15)
+        npt.assert_allclose(np.asarray(ig_k0 / summ.nbar_g), beff_np, rtol=1e-14)
 
         # Physical NFW profile at grid.k[0] = 1e-4 Mpc^-1: agrees with b_eff to < 1e-5
         ig_kmin = simpson_integrate(
