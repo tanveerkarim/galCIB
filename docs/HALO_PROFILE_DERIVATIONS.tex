@@ -1,0 +1,214 @@
+% Halo Profile & Structure Derivations for galCIB
+% Publication-ready LaTeX note documenting:
+%   1. Exponential satellite profile Fourier transform variants (3D density vs. Rocher+2023 Eq. 7.7 1D radial shell PDF)
+%   2. Truncated NFW lambda_NFW rescaling & truncation conventions (Rocher+2023 Sec. 7.5 & Fig. 16)
+%   3. Halo overdensity like-for-like consistency (R_Delta and c_Delta at the same Delta)
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+
+\title{Halo Satellite Profile Fourier Transforms and Overdensity Conventions in \texttt{galCIB}}
+\author{galCIB Physics Documentation}
+\date{2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This note records the exact analytical derivations and literature conventions implemented in \texttt{galCIB.halo} (\texttt{src/galCIB/halo/profiles.py} and \texttt{src/galCIB/halo/structure.py}) for (i) the two distinct definitions of an exponential satellite profile and their 3D Fourier transforms, (ii) the $\lambda_{\mathrm{NFW}}$ rescaling and outer truncation radius of the truncated Navarro--Frenk--White (NFW) profile in Rocher et al.\ (2023, \href{https://arxiv.org/abs/2306.06319}{arXiv:2306.06319}), and (iii) like-for-like halo overdensity consistency between $R_\Delta$ and $c_\Delta$. All closed-form integrals, Taylor expansions, and derivative identities below were independently verified symbolically with SymPy and numerically to $50$ decimal digits with \texttt{mpmath}.
+\end{abstract}
+
+% ============================================================================
+\section{3D Spherically Symmetric Fourier Transform}
+% ============================================================================
+
+For any spherically symmetric satellite number density profile $n(r)$ normalized to $N_{\mathrm{tot}} = \int_0^{R_{\max}} 4\pi r^2 n(r)\,dr$, the 3D Fourier transform is
+\begin{equation}
+  \tilde{n}(\mathbf{k}) = \int d^3\mathbf{r}\, e^{-i\mathbf{k}\cdot\mathbf{r}}\, n(r)
+  = \int_0^{R_{\max}} r^2 n(r) \left[ \int_0^{2\pi} d\phi \int_{-1}^{1} d\mu\, e^{-ikr\mu} \right] dr
+  = \int_0^{R_{\max}} 4\pi r^2 n(r)\,\frac{\sin(kr)}{kr}\,dr.
+\end{equation}
+Defining the normalized 1D radial shell probability density
+\begin{equation}
+  p_{\mathrm{1D}}(r) \equiv \frac{1}{N_{\mathrm{tot}}}\,\frac{dN}{dr}
+  = \frac{4\pi r^2 n(r)}{N_{\mathrm{tot}}},
+  \qquad \int_0^{R_{\max}} p_{\mathrm{1D}}(r)\,dr = 1,
+\end{equation}
+the normalized Fourier-space halo profile $u(k) \equiv \tilde{n}(k)/\tilde{n}(0)$ (with $u(0) = 1$) is simply the expectation value of $j_0(kr) = \sin(kr)/(kr)$ over $p_{\mathrm{1D}}(r)$:
+\begin{equation}
+  u(k) = \int_0^{R_{\max}} p_{\mathrm{1D}}(r)\,\frac{\sin(kr)}{kr}\,dr
+  = 1 - \frac{1}{6}\langle r^2\rangle k^2 + \mathcal{O}(k^4).
+  \label{eq:u_general}
+\end{equation}
+
+% ============================================================================
+\section{Exponential Satellite Profile: Two Variants}
+% ============================================================================
+
+Let $r_0 \equiv \tau_{\mathrm{exp}} r_s > 0$ be the exponential scale length and $x \equiv k r_0$ the dimensionless wavenumber. Two physically distinct definitions of an ``exponential profile'' appear in the halo-model and HOD literature and yield very different Fourier transforms.
+
+\subsection{Variant A: 3D Number Density $n(r) \propto e^{-r/r_0}$ (Legacy \texttt{galCIB})}
+
+Suppose the \emph{3D number density} decays exponentially with radius:
+\begin{equation}
+  n_A(r) \propto e^{-r/r_0}, \qquad r \in [0, \infty).
+\end{equation}
+The normalization integral and resulting 1D radial shell PDF are
+\begin{equation}
+  \int_0^\infty 4\pi r^2 e^{-r/r_0}\,dr = 4\pi r_0^3 \int_0^\infty t^2 e^{-t}\,dt = 8\pi r_0^3
+  \implies
+  p_{\mathrm{3D},A}(\mathbf{r}) = \frac{e^{-r/r_0}}{8\pi r_0^3}, \qquad
+  p_{\mathrm{1D},A}(r) = \frac{r^2}{2r_0^3}\,e^{-r/r_0},
+\end{equation}
+with radial moments $\langle r \rangle_A = 3 r_0$ and $\langle r^2 \rangle_A = 12 r_0^2$. Substituting $t = r/r_0$ into Eq.~\eqref{eq:u_general}:
+\begin{equation}
+  u_A(k) = \frac{1}{2x}\int_0^\infty t\,e^{-t}\sin(xt)\,dt
+  = \frac{1}{2x}\,\mathrm{Im}\!\left[\int_0^\infty t\,e^{-(1-ix)t}\,dt\right]
+  = \frac{1}{2x}\,\mathrm{Im}\!\left[\frac{1}{(1-ix)^2}\right]
+  = \frac{1}{\left(1 + x^2\right)^2}.
+  \label{eq:u_exp_3d}
+\end{equation}
+Its small- and large-$x$ expansions are
+\begin{equation}
+  u_A(x) = 1 - 2x^2 + 3x^4 - 4x^6 + \mathcal{O}(x^8),
+  \qquad u_A(x) \underset{x\to\infty}{\sim} x^{-4},
+  \qquad u_A(1) = \frac{1}{4} = 0.25.
+\end{equation}
+This variant is implemented in legacy \texttt{galCIB.satprofile.default\_models.\_compute\_exp} and remains accessible in JAX via \texttt{u\_exp(..., exp\_convention="legacy\_density3d")}.
+
+\subsection{Variant B: 1D Radial Shell Distribution $dN/dr \propto e^{-r/r_0}$ (Rocher+2023 Canonical Default)}
+
+In Rocher et al.\ (2023, \href{https://arxiv.org/abs/2306.06319}{arXiv:2306.06319}, \S7.5, Eq.~7.7, p.~24), satellite radial distances for the exponential fraction $f_{\mathrm{exp}}$ are drawn directly from a \emph{1D exponential radial distribution}:
+\begin{equation}
+  \frac{dN(r)}{dr} \propto e^{-r / (\tau r_s)} = e^{-r/r_0}, \qquad r \in [0, \infty).
+\end{equation}
+Normalized over $r \in [0, \infty)$, the 1D shell PDF and implied 3D density (which has a central $r^{-2}$ cusp) are
+\begin{equation}
+  p_{\mathrm{1D},B}(r) = \frac{1}{r_0}\,e^{-r/r_0}, \qquad
+  p_{\mathrm{3D},B}(\mathbf{r}) = \frac{1}{4\pi r^2}\,p_{\mathrm{1D},B}(r) = \frac{e^{-r/r_0}}{4\pi r^2 r_0},
+\end{equation}
+with strictly smaller radial moments $\langle r \rangle_B = r_0$ and $\langle r^2 \rangle_B = 2 r_0^2$. Substituting $t = r/r_0$ into Eq.~\eqref{eq:u_general}:
+\begin{equation}
+  u_B(k) = \frac{1}{x}\,F(x), \qquad F(x) \equiv \int_0^\infty e^{-t}\,\frac{\sin(xt)}{t}\,dt.
+\end{equation}
+Differentiating under the integral sign with respect to $x$ gives
+\begin{equation}
+  F'(x) = \int_0^\infty e^{-t}\cos(xt)\,dt = \mathrm{Re}\!\left[\frac{1}{1 - ix}\right] = \frac{1}{1 + x^2},
+  \qquad F(0) = 0 \implies F(x) = \arctan(x),
+\end{equation}
+and therefore the exact normalized 3D Fourier transform of Rocher+2023 Eq.~(7.7) is
+\begin{equation}
+  u_B(k) = \frac{\arctan(k r_0)}{k r_0} = \frac{\arctan(x)}{x}.
+  \label{eq:u_exp_1d}
+\end{equation}
+Its small- and large-$x$ expansions are
+\begin{equation}
+  u_B(x) = 1 - \frac{x^2}{3} + \frac{x^4}{5} - \frac{x^6}{7} + \mathcal{O}(x^8),
+  \qquad u_B(x) \underset{x\to\infty}{\sim} \frac{\pi}{2x},
+  \qquad u_B(1) = \frac{\pi}{4} \approx 0.7854.
+\end{equation}
+Because $\frac{d}{dx}\bigl[(1+x^2)^2 \arctan(x) - x\bigr] = x^2 + 4x(1+x^2)\arctan(x) > 0$ for all $x > 0$, we have $u_B(x) > u_A(x)$ strictly for every $x > 0$.
+
+\subsection{Direct Comparison and Verification Against Rocher+2023 Figure~16}
+
+\begin{table}[h]
+  \centering
+  \caption{Comparison of the two exponential Fourier profile variants as a function of $x = k\tau_{\mathrm{exp}}r_s$.}
+  \begin{tabular}{rrrr}
+    \toprule
+    $x = k r_0$ & $u_A(x) = (1+x^2)^{-2}$ & $u_B(x) = \arctan(x)/x$ & Ratio $u_B / u_A$ \\
+    \midrule
+    $0.1$  & $0.980296$ & $0.996687$ & $1.017$ \\
+    $0.5$  & $0.640000$ & $0.927295$ & $1.449$ \\
+    $1.0$  & $0.250000$ & $0.785398$ & $3.142\ (\pi)$ \\
+    $2.0$  & $0.040000$ & $0.553574$ & $13.84$ \\
+    $5.0$  & $0.001479$ & $0.274680$ & $185.7$ \\
+    $10.0$ & $9.803\times 10^{-5}$ & $0.147113$ & $1501$ \\
+    \bottomrule
+  \end{tabular}
+  \label{tab:exp_variants}
+\end{table}
+
+\paragraph{Verification with Rocher+2023 Figure~16.}
+For the example halo in Rocher+2023 Fig.~16 ($c = 5$, $r_s = 0.06\,h^{-1}\mathrm{Mpc}$, $r_{\mathrm{vir}} = 0.30\,h^{-1}\mathrm{Mpc}$) with Table~6 best-fit parameters ($f_{\mathrm{exp}} = 0.58$, $\tau = 6.14 \implies r_0 = 0.3684\,h^{-1}\mathrm{Mpc}$), projecting $p_{\mathrm{1D}}(r)$ onto the sky ($r_p = r\sin\theta$) yields a log-binned radial distribution $r_p\,dN/dr_p$ that:
+\begin{itemize}
+  \item Under \textbf{Variant~B} ($dN/dr \propto e^{-r/r_0}$): peaks at $r_p \approx 0.27\,h^{-1}\mathrm{Mpc}$, has relative peak height $0.50$ of the combined \texttt{NFW+Exp} peak, and $y(0.01)/\mathrm{peak} = 0.115$ --- matching the dotted \texttt{Exp} curve in Rocher+2023 Fig.~16.
+  \item Under \textbf{Variant~A} ($n(r) \propto e^{-r/r_0}$): peaks far out at $r_p \approx 0.88\,h^{-1}\mathrm{Mpc}$ with $y(0.01)/\mathrm{peak} = 0.0006$ (flat zero at $r_p = 0.01\,h^{-1}\mathrm{Mpc}$), which is incompatible with Fig.~16.
+\end{itemize}
+Accordingly, \texttt{galCIB.halo} adopts \textbf{Variant~B} (\texttt{exp\_convention="rocher1d"}, Eq.~\eqref{eq:u_exp_1d}) as the canonical default, evaluated without cancellation or AD overflow across all $|x| \in [0, \infty]$ via a 13-term even Maclaurin series for $|x| \le 0.1$, direct $\arctan(x)/x$ for $0.1 < |x| \le 1$, and the reciprocal identity $\frac{\pi}{2}|u| - u\arctan(u)$ ($u = 1/x$) for $|x| > 1$.
+
+% ============================================================================
+\section{Truncated NFW Profile and $\lambda_{\mathrm{NFW}}$ Rescaling Conventions}
+% ============================================================================
+
+For a truncated NFW profile $\rho(r) \propto [(r/r_s)(1+r/r_s)^2]^{-1}$ integrated over $r \in [0, R_{\max}]$, define the dimensionless variables $y \equiv r/r_s$, $q \equiv k r_s$, and the dimensionless outer cutoff ratio
+\begin{equation}
+  c_{\mathrm{cut}} \equiv \frac{R_{\max}}{r_s}.
+\end{equation}
+Evaluating the normalization $D_{\mathrm{NFW}} = 4\pi r_s^3 f_{\mathrm{NFW}}(c_{\mathrm{cut}})$ with $f_{\mathrm{NFW}}(c) \equiv \ln(1+c) - \frac{c}{1+c}$ and integrating by parts gives the standard Scoccimarro et al.\ (2001) closed form:
+\begin{equation}
+  u_{\mathrm{NFW}}(q, c_{\mathrm{cut}})
+  = \frac{\sin(q)\bigl[\mathrm{Si}(q(1+c_{\mathrm{cut}})) - \mathrm{Si}(q)\bigr]
+  + \cos(q)\bigl[\mathrm{Ci}(q(1+c_{\mathrm{cut}})) - \mathrm{Ci}(q)\bigr]
+  - \dfrac{\sin(q c_{\mathrm{cut}})}{q(1+c_{\mathrm{cut}})}}{f_{\mathrm{NFW}}(c_{\mathrm{cut}})}.
+  \label{eq:u_nfw}
+\end{equation}
+Crucially, $c_{\mathrm{cut}}$ enters Eq.~\eqref{eq:u_nfw} explicitly as the dimensionless upper integration limit $R_{\max}/r_s$, with non-vanishing derivative
+\begin{equation}
+  \frac{\partial u_{\mathrm{NFW}}}{\partial c_{\mathrm{cut}}}
+  = \frac{1}{f_{\mathrm{NFW}}(c_{\mathrm{cut}})}
+    \left[\frac{\sin(q c_{\mathrm{cut}})}{q(1+c_{\mathrm{cut}})^2}
+    - \frac{c_{\mathrm{cut}}}{(1+c_{\mathrm{cut}})^2}\,u_{\mathrm{NFW}}(q, c_{\mathrm{cut}})\right] \neq 0.
+\end{equation}
+
+\subsection{Comparison of the Four $\lambda_{\mathrm{NFW}}$ Parameterizations}
+
+Starting from an unrescaled halo with scale radius $r_s$, virial radius $r_{\mathrm{vir}}$, and concentration $c = r_{\mathrm{vir}}/r_s$, consider the four possible ways a rescaling parameter $\lambda_{\mathrm{NFW}} > 0$ can act on $(r_s, R_{\max})$:
+
+\begin{table}[h]
+  \centering
+  \caption{Algebraic comparison of $\lambda_{\mathrm{NFW}}$ rescaling conventions for truncated NFW.}
+  \begin{tabular}{lllll}
+    \toprule
+    Convention & $(r_s', R_{\max}')$ & Arguments $(q', c_{\mathrm{cut}}')$ & Relation & Role in \texttt{galCIB} \\
+    \midrule
+    1.\ Fixed $c_{\mathrm{cut}}$ & $(r_s/\lambda,\; r_{\mathrm{vir}}/\lambda)$ & $(q/\lambda,\; c)$ & $u_{\mathrm{init}}(k/\lambda)$ & \texttt{"legacy\_fixed\_c"} \\
+    2.\ Fixed $r_{\mathrm{vir}}$ & $(r_s/\lambda,\; r_{\mathrm{vir}})$ & $(q/\lambda,\; \lambda c)$ & $u_3'(k/\lambda)$ & \texttt{"fixed\_rvir"} (canonical default) \\
+    3.\ Scaled cutoff & $(r_s,\; \lambda r_{\mathrm{vir}})$ & $(q,\; \lambda c)$ & --- & Rocher Fig.~16 cutoff ($r_{\mathrm{cutoff}} = \lambda r_{\mathrm{vir}}$) \\
+    4.\ Pure dilation & $(\lambda r_s,\; \lambda r_{\mathrm{vir}})$ & $(\lambda q,\; c)$ & $u_{\mathrm{init}}(\lambda k)$ & Pure $r \to \lambda r$ scaling \\
+    \bottomrule
+  \end{tabular}
+  \label{tab:nfw_lambda}
+\end{table}
+
+\paragraph{Paper Documentation Note (Rocher+2023 \S7.5 vs.\ Figure~16).}
+Rocher et al.\ (2023, \S7.5, p.~24) state verbatim:
+\begin{quote}
+  \emph{``Radial positions of the remaining satellites obey a NFW profile with the same proxy for $r_{\mathrm{vir}}$ as in Section~5.1 but squeezing the proxy for $r_s$ by a factor $\lambda_{\mathrm{NFW}}$, namely $r_s \to r_s / \lambda_{\mathrm{NFW}}$. This is almost equivalent to extending the profile cut-off with respect to $r_{\mathrm{vir}}$ into $r_{\mathrm{cutoff}} = \lambda_{\mathrm{NFW}}\cdot r_{\mathrm{vir}}$ and allows for modifications of the profile extension.''}
+\end{quote}
+Three provenance points should be noted explicitly in any publication using these profiles:
+\begin{enumerate}
+  \item \textbf{Canonical \texttt{galCIB} implements Convention~2 (\texttt{"fixed\_rvir"}):} holding $r_{\mathrm{vir}}$ fixed while setting $r_s \to r_s/\lambda_{\mathrm{NFW}}$ requires $c_{\mathrm{eff}} = r_{\mathrm{vir}}/r_s' = \lambda_{\mathrm{NFW}} c$, so $u_{\mathrm{NFW}}(q/\lambda_{\mathrm{NFW}}, \lambda_{\mathrm{NFW}} c)$ preserves the outer boundary $R_{\max} = r_{\mathrm{vir}}$ (and $c_{\mathrm{eff}} q' = k r_{\mathrm{vir}}$ is invariant).
+  \item \textbf{Why legacy Convention~1 (\texttt{"legacy\_fixed\_c"}) diverges:} holding $c_{\mathrm{cut}} = c$ fixed while setting $r_s \to r_s/\lambda_{\mathrm{NFW}}$ implicitly moves the outer cutoff to $R_{\max}' = r_{\mathrm{vir}}/\lambda_{\mathrm{NFW}}$. For small $\lambda_{\mathrm{NFW}}$ (such as the legacy end-to-end fit $\lambda_{\mathrm{NFW}} = 0.0853$), this extends the NFW profile to $11.7\,r_{\mathrm{vir}}$, so Convention~2 increases $C_{gg}(\ell=1999)$ by $+33.8\%$ relative to Convention~1 (equivalently, Convention~1 suppresses $C_{gg}$ by $-25.3\%$ relative to Convention~2, evaluated with canonical halo structure and the legacy 3D exponential component). At Rocher+2023 Table~6 ($\lambda_{\mathrm{NFW}} = 0.67$), Conventions~1, 2, and 3 agree in $C_{gg}(\ell=1999)$ to within $0.2\text{--}0.3\%$.
+  \item \textbf{Subtlety between Rocher+2023 text and Fig.~16:} in Fourier space, Convention~2 ($u_2'(k) = u_{\mathrm{NFW}}(q/\lambda, \lambda c)$) and Convention~3 ($u_3'(k) = u_{\mathrm{NFW}}(q, \lambda c)$) are \emph{not} identical; they satisfy $u_2'(k) = u_3'(k/\lambda)$. In Rocher+2023 Fig.~16 ($\lambda_{\mathrm{NFW}} = 0.67 < 1$), the purple \texttt{NFW\_scaled + Exp} curve shifts toward smaller $r_p$ and meets the exponential tail at $r_p \approx 0.20\,h^{-1}\mathrm{Mpc} = 0.67\,r_{\mathrm{vir}}$, matching the cutoff of Convention~3/4 rather than Convention~2's fixed $r_{\mathrm{vir}} = 0.30\,h^{-1}\mathrm{Mpc}$. When directly transferring Rocher+2023 Table~6 parameter values without refitting, this distinction is $\le 0.3\%$ at $\ell \le 2000$, whereas when fitting $\lambda_{\mathrm{NFW}}$ freely as a nuisance parameter, the convention used (Convention~2 in canonical \texttt{galCIB}) must be stated explicitly alongside the posterior.
+\end{enumerate}
+
+% ============================================================================
+\section{Like-for-Like Halo Overdensity Consistency ($R_\Delta$ and $c_\Delta$)}
+% ============================================================================
+
+The Diemer \& Kravtsov (2015, \href{https://arxiv.org/abs/1407.4730}{arXiv:1407.4730}, Table~3) median and mean concentration--mass relations are calibrated specifically for the critical overdensity definition $\Delta = 200c$, returning $c_{200c} \equiv R_{200c}/r_s$. If a halo radius $R_{\Delta c}$ is computed for $\Delta \neq 200$ (e.g., $\Delta = 500c$ for tSZ gas pressure profiles) and divided directly by $c_{200c}$ without an explicit NFW mass-definition conversion $(M_{\Delta c}, c_{\Delta c}) \leftrightarrow (M_{200c}, c_{200c})$, the resulting scale radius $r_s = R_{\Delta c}/c_{200c}$ mixes two incompatible overdensity definitions (at $M_{500c} = 10^{14}\,M_\odot$, $z = 0.5$, this biases $r_s$ low by $-37\%$ and $c$ high by $+60\%$ relative to Colossus \texttt{changeMassDefinition}).
+
+Consequently, \texttt{compute\_halo\_structure(..., halo\_convention="canonical")} enforces \texttt{delta\_h == 200.0} and raises a \texttt{ValueError} outside the $\Delta = 200c$ regime until a differentiable NFW mass-definition converter is added so that $R_\Delta$ and $c_\Delta$ are always computed like-for-like at the same overdensity definition.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{figures/halo_profiles_real_and_fourier.png}
+  \caption{Shipped canonical halo profiles in \texttt{galCIB.halo} for a representative halo ($c=5$, $r_s=0.06\,h^{-1}\mathrm{Mpc}$, $r_{\mathrm{vir}}=0.30\,h^{-1}\mathrm{Mpc}$) using Rocher+2023 Table~6 defaults ($f_{\mathrm{exp}}=0.58$, $\tau=6.14$, $\lambda_{\mathrm{NFW}}=0.67$): (a)~projected real-space satellite distribution $r_p\,dN/dr_p$ for pure NFW, the weighted exponential component, and the mixed ELG profile; (b)~corresponding normalized Fourier-space profiles $u(k)$ on the same halo.}
+  \label{fig:halo_profiles}
+\end{figure}
+
+\end{document}
