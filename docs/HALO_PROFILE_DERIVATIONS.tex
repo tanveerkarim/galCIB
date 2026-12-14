@@ -207,7 +207,7 @@ Consequently, \texttt{compute\_halo\_structure(..., halo\_convention="canonical"
 \begin{figure}[htbp]
   \centering
   \includegraphics[width=\textwidth]{figures/halo_profiles_real_and_fourier.png}
-  \caption{Visual comparison of the canonical and legacy halo profile conventions implemented in \texttt{galCIB.halo}: (a)~projected real-space satellite distributions $r_p\,dN/dr_p$ in the Rocher+2023 Fig.~16 halo ($c=5$, $r_s=0.06\,h^{-1}\mathrm{Mpc}$, $r_{\mathrm{vir}}=0.30\,h^{-1}\mathrm{Mpc}$, $f_{\mathrm{exp}}=0.58$, $\tau=6.14$, $\lambda_{\mathrm{NFW}}=0.67$) comparing both exponential variants and all three $\lambda_{\mathrm{NFW}}$ truncation bounds; (b)~corresponding normalized Fourier profiles $u(k)$ on the same halo; (c)~Fourier-space truncated NFW $\lambda_{\mathrm{NFW}}$ conventions at $\lambda=0.67$ vs.\ $\lambda=0.0853$; and (d)~Diemer \& Kravtsov (2015) $c_{200c}(M_h, z)$ canonical JAX vs.\ Colossus \texttt{diemer15} vs.\ legacy \texttt{DopplerCIB}.}
+  \caption{Shipped canonical halo profiles in \texttt{galCIB.halo} for a representative halo ($c=5$, $r_s=0.06\,h^{-1}\mathrm{Mpc}$, $r_{\mathrm{vir}}=0.30\,h^{-1}\mathrm{Mpc}$) using Rocher+2023 Table~6 defaults ($f_{\mathrm{exp}}=0.58$, $\tau=6.14$, $\lambda_{\mathrm{NFW}}=0.67$): (a)~projected real-space satellite distribution $r_p\,dN/dr_p$ for pure NFW, the weighted exponential component, and the mixed ELG profile; (b)~corresponding normalized Fourier-space profiles $u(k)$ on the same halo.}
   \label{fig:halo_profiles}
 \end{figure}
 
