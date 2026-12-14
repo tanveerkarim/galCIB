@@ -9,7 +9,11 @@ and extensibility, ``jax.jit`` / ``jax.vmap`` execution, and array broadcasting
 
 import ast
 from dataclasses import FrozenInstanceError
+import os
 from pathlib import Path
+import subprocess
+import sys
+import textwrap
 import warnings
 
 import jax
@@ -2089,21 +2093,94 @@ class TestJaxJitAndVmap:
     def test_phase2_compute_halo_structure_does_not_mutate_x64_config(
         self, synthetic_grid: CosmologyGrid
     ):
-        prev_x64 = bool(jax.config.jax_enable_x64)
-        try:
-            jax.config.update("jax_enable_x64", True)
-            _ = compute_halo_structure(synthetic_grid)
-            assert bool(jax.config.jax_enable_x64) is True
+        assert bool(jax.config.jax_enable_x64) is True
+        _ = compute_halo_structure(synthetic_grid)
+        _ = HaloStructure.from_cosmology_grid(synthetic_grid)
+        assert bool(jax.config.jax_enable_x64) is True
+
+        # Run the jax_enable_x64=False non-mutation check in a clean subprocess
+        # with fresh float32 leaves (toggling x64 mid-process on pre-existing
+        # float64 leaves triggers MLIR verifier mismatches on JAX <= 0.10.2).
+        script = textwrap.dedent(
+            """\
+            import warnings
+            import jax
+            import jax.numpy as jnp
+            import numpy as np
+            from galCIB.cosmology import CosmologyGrid
+            from galCIB.halo import HaloStructure, compute_halo_structure
 
             jax.config.update("jax_enable_x64", False)
             assert bool(jax.config.jax_enable_x64) is False
+
+            nz, nk, nm = 3, 6, 4
+            z = np.linspace(0.2, 1.4, nz, dtype=np.float32)
+            k = np.geomspace(1e-2, 10.0, nk, dtype=np.float32)
+            mh = np.geomspace(1e11, 1e14, nm, dtype=np.float32)
+            chi = (800.0 + 1800.0 * z).astype(np.float32)
+            hz = (67.66 * np.sqrt(0.30966 * (1.0 + z) ** 3 + 0.69034)).astype(np.float32)
+            pk_k = (5e3 * (k / 0.05) ** (-1.5)).astype(np.float32)
+            pk_grid = (pk_k[:, None] / ((1.0 + z[None, :]) ** 2)).astype(np.float32)
+
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
-                _ = compute_halo_structure(synthetic_grid)
-                _ = HaloStructure.from_cosmology_grid(synthetic_grid)
+                grid32 = CosmologyGrid.from_arrays(
+                    z=z,
+                    k=k,
+                    Mh=mh,
+                    chi=chi,
+                    Hz=hz,
+                    H0=np.float32(67.66),
+                    Om0=np.float32(0.30966),
+                    Ode0=np.float32(0.69034),
+                    Ob_z=np.full(nz, 0.049, dtype=np.float32),
+                    Om_z=np.linspace(0.45, 0.85, nz, dtype=np.float32),
+                    rho_crit=np.linspace(1.5e11, 5.0e11, nz, dtype=np.float32),
+                    mean_density0=np.float32(3.9e10),
+                    pk_grid=pk_grid,
+                    dlnpk_dlnk=np.linspace(0.8, -2.2, nk, dtype=np.float32),
+                    hmf_grid=np.full((nm, nz), 1e-4, dtype=np.float32),
+                    use_little_h=False,
+                )
+                assert all(
+                    leaf.dtype == jnp.float32
+                    for leaf in jax.tree_util.tree_leaves(grid32)
+                )
+                s1 = compute_halo_structure(grid32)
+                s2 = HaloStructure.from_cosmology_grid(grid32)
+
             assert bool(jax.config.jax_enable_x64) is False
-        finally:
-            jax.config.update("jax_enable_x64", prev_x64)
+            assert s1.c.dtype == jnp.float32
+            assert s2.c.dtype == jnp.float32
+            """
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "JAX_PLATFORMS": "cpu",
+                "JAX_ENABLE_X64": "0",
+                "OMP_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "NUMBA_NUM_THREADS": "1",
+                "XLA_FLAGS": (
+                    "--xla_cpu_multi_thread_eigen=false "
+                    "intra_op_parallelism_threads=1"
+                ),
+            }
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert result.returncode == 0, (
+            f"x64=False subprocess failed (rc={result.returncode}):\n"
+            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
+        )
 
 
 # ===========================================================================

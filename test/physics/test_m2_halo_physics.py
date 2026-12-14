@@ -2445,8 +2445,11 @@ class TestAutodiffAndBoundaryProbes:
                 assert all(math.isfinite(v) for v in vals), (
                     f"NaN/Inf leakage in u_mixed at f_exp={f_val}, k={k_val}: {vals}"
                 )
-                if math.isinf(k_val) or f_val == 0.0:
+                if math.isinf(k_val):
                     assert vals[0] == 0.0
+                elif f_val == 0.0:
+                    # u_nfw(k=1e160) ~ O(1/q^2) ~ 1e-321: either 0.0 or subnormal under IEEE gradual underflow
+                    assert abs(vals[0]) <= 1e-300
                 else:
                     # Canonical rocher1d: arctan(x)/x ~ pi/(2x) is normal float64 at x=5.2e160
                     npt.assert_allclose(
@@ -2662,15 +2665,25 @@ class TestAutodiffAndBoundaryProbes:
 
     def test_tinker10_bias_extreme_regimes_values_and_gradients(self):
         """Verify finite values and 1st/2nd gradients in extreme tinker10_bias regimes."""
-        # 1. nu = 1e-300 with delta_h = 50.0 (a < 0): sigmoid guard avoids inf/inf = NaN
-        v_low, g1_low, g2_low = (
-            float(v) for v in _tinker10_mean_jet2_jit(jnp.float64(1e-300), 50.0)
-        )
-        assert all(math.isfinite(v) for v in (v_low, g1_low, g2_low))
-        # At nu -> 0 with a < 0, frac_term -> 1 so b -> 1 - A
+        # 1a. Forward value at nu = 1e-300 with delta_h = 50.0 (a < 0):
+        #     sigmoid guard eliminates inf/inf = NaN in b(nu); at nu -> 0 with a < 0,
+        #     frac_term -> 1 so b -> 1 - A.
         y50 = math.log10(50.0)
         a_coef_50 = 1.0 + 0.24 * y50 * math.exp(-((4.0 / y50) ** 4))
-        npt.assert_allclose(v_low, 1.0 - a_coef_50, rtol=1e-12, atol=1e-13)
+        v_ultra_low = float(
+            _tinker10_bias_jit(jnp.float64(1e-300), delta_h=50.0, delta_wrt="mean")
+        )
+        assert math.isfinite(v_ultra_low)
+        npt.assert_allclose(v_ultra_low, 1.0 - a_coef_50, rtol=1e-12, atol=1e-13)
+
+        # 1b. Value and 1st/2nd AD at nu = 1e-50 with delta_h = 50.0 (49 dex below
+        #     physical halos, where 1/nu^2 = 1e100 and the true analytical d^2b/dnu^2
+        #     is representable in IEEE float64 across JAX 0.6.2-0.12.1).
+        v_low, g1_low, g2_low = (
+            float(v) for v in _tinker10_mean_jet2_jit(jnp.float64(1e-50), 50.0)
+        )
+        assert all(math.isfinite(v) for v in (v_low, g1_low, g2_low))
+        assert abs(v_low - (1.0 - a_coef_50)) < 1e-6
 
         # 2. nu = 1e100 with delta_h = 1e10: no overflow in frac_term
         v_hi, g1_hi, g2_hi = (
