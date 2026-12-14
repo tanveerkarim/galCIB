@@ -2303,14 +2303,14 @@ class TestAngularDensityNormalizationAndRescaling:
         occ_zero_elg = evaluate_hod(
             "DESI-ELG", synthetic_grid, {**DESI_ELG_HOD_SPEC.defaults(), "Ac": 0.0}
         )
-        with pytest.raises(ValueError, match="must be finite and > 0"):
+        with pytest.raises(ValueError, match="must be finite and >= 0"):
             normalize_occupation_to_dndz(
                 synthetic_grid, occ_zero_elg, dndz_per_deg2=synthetic_dndz
             )
         occ_zero_ghod = evaluate_hod(
             "GHOD", synthetic_grid, {**GHOD_HOD_SPEC.defaults(), "Ac": 0.0, "As": 0.0}
         )
-        with pytest.raises(ValueError, match="must be finite and > 0"):
+        with pytest.raises(ValueError, match="must be finite and >= 0"):
             normalize_occupation_to_dndz(
                 synthetic_grid, occ_zero_ghod, dndz_per_deg2=synthetic_dndz
             )
@@ -2617,7 +2617,7 @@ class TestAngularDensityNormalizationAndRescaling:
 
         # Unnormalized dndz_init == 0 with target > 0 raises ValueError
         zero_elg = {**DESI_ELG_HOD_SPEC.defaults(), "Ac": 0.0, "As": 0.0}
-        with pytest.raises(ValueError, match="must be finite and > 0"):
+        with pytest.raises(ValueError, match="must be finite and >= 0"):
             rescale_hod_to_dndz(
                 synthetic_grid, DESI_ELG_HOD, zero_elg, dndz_per_deg2=synthetic_dndz
             )
