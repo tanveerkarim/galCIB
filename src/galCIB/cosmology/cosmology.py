@@ -29,7 +29,6 @@ import camb
 import numpy as np
 from astropy import constants as const
 from astropy import units as u
-from scipy.interpolate import CubicSpline
 
 # Physical critical density at H = 100 km s^-1 Mpc^-1:
 #   3 * (100 km/s/Mpc)^2 / (8 pi G) in Msun Mpc^-3 (~2.775366272458e11)
@@ -82,9 +81,10 @@ def _extract_params_from_astropy(
 ) -> dict[str, Any]:
     """Extract CAMB-compatible background parameters from an Astropy cosmology."""
     H0 = float(astro.H0.to_value(u.km / u.s / u.Mpc))
-    if astro.Ob0 is None:
+    if astro.Ob0 is None or not math.isfinite(float(astro.Ob0)) or float(astro.Ob0) <= 0.0:
         raise ValueError(
-            "astropy_cosmo must specify baryon density Ob0 to initialize CAMB."
+            "astropy_cosmo must specify a strictly positive baryon density Ob0 "
+            "to initialize CAMB."
         )
     Ob0 = float(astro.Ob0)
     Odm0 = float(astro.Odm0)
@@ -293,6 +293,20 @@ class Cosmology:
             default_s8 = 0.8102
             source_astropy_om0 = float(astro.Om0)
 
+        # Shared (mnu, n_massive_neutrinos) invariant validation for all code paths
+        mnu_final = float(p["mnu"])
+        n_mass_final = int(p["n_massive_neutrinos"])
+        if not math.isfinite(mnu_final) or mnu_final < 0.0:
+            raise ValueError(f"mnu must be finite and >= 0, got {mnu_final}.")
+        if mnu_final == 0.0 and n_mass_final != 0:
+            raise ValueError(
+                f"n_massive_neutrinos must be 0 when mnu == 0, got {n_mass_final}."
+            )
+        if mnu_final > 0.0 and n_mass_final <= 0:
+            raise ValueError(
+                f"n_massive_neutrinos must be >= 1 when mnu > 0, got {n_mass_final}."
+            )
+
         self._target_sigma8 = (
             None if As is not None else float(default_s8 if sigma8 is None else sigma8)
         )
@@ -300,8 +314,8 @@ class Cosmology:
         self._cosmo_params = p
         self.H0 = float(p["H0"])
         self.h = self.H0 / 100.0
-        self.mnu = float(p["mnu"])
-        self.n_massive_neutrinos = int(p["n_massive_neutrinos"])
+        self.mnu = mnu_final
+        self.n_massive_neutrinos = n_mass_final
 
         if hmf_grid is not None:
             hmf_arr = np.asarray(hmf_grid, dtype=np.float64)
@@ -338,7 +352,12 @@ class Cosmology:
 
         self._generate_mesh_grid()
         self.log10Mh_grid = np.log10(self.Mh_grid)
-        self.geom_factor = self.dchi_dz / (self.chi * self.chi)
+        self.geom_factor = np.divide(
+            self.dchi_dz,
+            self.chi * self.chi,
+            out=np.full_like(self.chi, np.inf, dtype=np.float64),
+            where=self.chi != 0.0,
+        )
 
     def _generate_mesh_grid(self, use_mesh_grid: bool = True) -> None:
         """Build 3D ``(k, Mh, z)`` meshgrids for legacy NumPy modules."""
@@ -364,8 +383,12 @@ class Cosmology:
             raise ValueError(f"camb_kmax must be finite and positive, got {camb_kmax}.")
         extrap_kmax = max(1.0e4, float(k_phys.max()) * 2.0)
 
-        # Build CAMB transfer redshift list (always includes z=0, <=100 pts, descending)
+        # Build CAMB transfer redshift list (always includes z=0, >=2 pts so
+        # get_matter_power_interpolator always returns a 2D RectBivariateSpline
+        # supporting exact analytic dy=1 differentiation, <=100 pts, descending).
         z_unique = np.unique(np.concatenate(([0.0], self.z)))
+        if z_unique.size == 1:
+            z_unique = np.array([0.0, 0.01], dtype=np.float64)
         if z_unique.size <= _CAMB_MAX_DIRECT_REDSHIFTS:
             z_camb = np.sort(z_unique)[::-1]
         else:
@@ -386,6 +409,7 @@ class Cosmology:
             "ns": self.ns,
             "As": As_init,
             "WantTransfer": True,
+            "WantCls": False,
         }
         if self.mnu > 0.0:
             camb_kwargs["neutrino_hierarchy"] = p.get("neutrino_hierarchy", "degenerate")
@@ -485,16 +509,28 @@ class Cosmology:
         else:
             pk_cb_phys = pk_mm_phys.copy()
 
-        # Exact 2D d ln P_cb(k, z) / d ln k via padded cubic spline in ln k
-        # (padding avoids spline boundary distortion at k_min and k_max).
-        k_pad = np.concatenate(([k_phys[0] * 0.9], k_phys, [k_phys[-1] * 1.1]))
-        pk_cb_pad = (
-            np.atleast_2d(pk_cb_interp.P(self.z, k_pad)).astype(np.float64).T * scale
-        )
-        spline_lnpk = CubicSpline(np.log(k_pad), np.log(pk_cb_pad), axis=0)
-        self.dlnpk_dlnk = np.asarray(
-            spline_lnpk.derivative()(np.log(k_phys)), dtype=np.float64
-        )
+        # Exact 2D d ln P_cb(k, z) / d ln k via CAMB RectBivariateSpline's
+        # analytic dy=1 derivative w.r.t. ln(k) (independent of user Nk
+        # resolution, zero BAO spline aliasing, and machine-precision h-invariant).
+        # Note: RectBivariateSpline.__call__(z, ln_k, grid=True) sorts unique
+        # evaluation coordinates internally when grid=True only in older SciPy;
+        # evaluate on np.log(k_phys) with grid=True and verify monotonic z ordering.
+        if np.all(np.diff(self.z) > 0.0):
+            self.dlnpk_dlnk = np.atleast_2d(
+                pk_cb_interp(self.z, np.log(k_phys), dy=1, grid=True)
+            ).astype(np.float64).T
+        else:
+            # Handle unsorted or duplicate z entries safely via ev()
+            ln_k = np.log(k_phys)
+            self.dlnpk_dlnk = np.column_stack(
+                [
+                    np.asarray(
+                        pk_cb_interp.ev(np.full_like(ln_k, float(zi)), ln_k, dy=1),
+                        dtype=np.float64,
+                    )
+                    for zi in self.z
+                ]
+            )
 
         # Convert P(k, z) to requested unit convention
         if self.use_little_h:
