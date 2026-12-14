@@ -116,15 +116,25 @@ def _extract_params_from_astropy(
             mnu_val = float(np.sum(pos))
             n_mass = int(pos.size)
             if n_mass > 1 and not np.allclose(pos, pos[0], rtol=1e-6):
-                # Unequal mass eigenstates: distinguish normal vs inverted
-                pos_sorted = np.sort(pos)
-                neutrino_hierarchy = (
-                    "inverted"
-                    if (pos_sorted.size >= 2 and pos_sorted[-2] > 0.5 * pos_sorted[-1])
-                    else "normal"
-                )
+                # Unequal mass eigenstates: distinguish normal vs inverted via
+                # exact mass-splitting gaps on the full sorted spectrum
+                # (delta_m32 < delta_m21 <=> inverted hierarchy, valid from
+                # minimal to quasi-degenerate sum m_nu).
+                m_sorted = np.sort(m_arr)
+                if m_sorted.size >= 3:
+                    neutrino_hierarchy = (
+                        "inverted"
+                        if (m_sorted[-1] - m_sorted[-2]) < (m_sorted[-2] - m_sorted[-3])
+                        else "normal"
+                    )
+                else:
+                    neutrino_hierarchy = "normal"
         if n_massive_override is not None:
             n_mass = int(n_massive_override)
+            # Explicit eigenstate-count override supersedes Astropy's spectrum,
+            # so use CAMB's degenerate hierarchy (otherwise CAMB ignores
+            # num_massive_neutrinos under normal/inverted hierarchy).
+            neutrino_hierarchy = "degenerate"
 
     if mnu_val == 0.0 and n_mass != 0:
         raise ValueError(
@@ -193,7 +203,16 @@ class Cosmology:
             ``P_cb + rho_cb,0`` prescription in internal Tinker+2008 HMF.
         camb_kmax: Optional CAMB transfer ``kmax`` [``Mpc^-1``]. Defaults to
             ``max(1.25 * k_phys.max(), 20.0)`` with power-law extrapolation
-            to ``1e4 Mpc^-1`` for high-``k`` HMF quadrature.
+            to ``1e4 Mpc^-1`` for high-``k`` HMF quadrature (converged to
+            ``< 0.015%`` for ``M_h >= 1e9 Msun``; pass ``camb_kmax=150.0``
+            for sub-percent HMF accuracy down to ``1e7 Msun``).
+
+    Notes:
+        For linear power spectra, CAMB is evaluated in a single pass with
+        ``WantCls=False`` and rescaled linearly to target ``sigma8``;
+        ``self.camb_results`` retains the initial unscaled ``As`` and
+        ``self.camb_pk_scale`` stores the exact linear scaling factor
+        ``(self.sigma8 / camb_results.get_sigma8_0())**2``.
     """
 
     def __init__(
@@ -205,7 +224,7 @@ class Cosmology:
         astropy_cosmo: Any | None = None,
         preset: str | None = None,
         sigma8: float | None = None,
-        ns: float = 0.9665,
+        ns: float | None = None,
         As: float | None = None,
         mnu: float | None = None,
         n_massive_neutrinos: int | None = None,
@@ -238,6 +257,8 @@ class Cosmology:
             )
         if np.any(~np.isfinite(self.z)) or np.any(self.z < 0.0):
             raise ValueError("zs must be finite and >= 0.")
+        if self.z.size >= 2 and np.any(np.diff(self.z) <= 0.0):
+            raise ValueError("zs must be strictly increasing.")
         if np.any(~np.isfinite(self.k)) or np.any(self.k <= 0.0):
             raise ValueError("ks must be finite and strictly positive.")
         if np.any(np.diff(self.k) <= 0.0):
@@ -250,7 +271,6 @@ class Cosmology:
         self.c = _SPEED_OF_LIGHT_KM_S
         self.preset = preset
         self.astropy_cosmo = astropy_cosmo
-        self.ns = float(ns)
         self.hmf_delta_h = float(hmf_delta_h)
         self.hmf_delta_wrt = str(hmf_delta_wrt)
         self.hmf_use_cb = bool(hmf_use_cb)
@@ -277,6 +297,7 @@ class Cosmology:
             elif n_massive_neutrinos is not None:
                 p["n_massive_neutrinos"] = int(n_massive_neutrinos)
             default_s8 = float(p["sigma8"])
+            default_ns = float(p["ns"])
             source_astropy_om0: float | None = None
         else:
             if astropy_cosmo is None:
@@ -291,7 +312,29 @@ class Cosmology:
                 n_massive_override=n_massive_neutrinos,
             )
             default_s8 = 0.8102
+            default_ns = 0.9665
             source_astropy_om0 = float(astro.Om0)
+
+        # Validate scalar primordial / neutrino parameters
+        ns_val = float(default_ns if ns is None else ns)
+        if not math.isfinite(ns_val):
+            raise ValueError(f"ns must be finite, got {ns}.")
+        self.ns = ns_val
+
+        if As is not None:
+            as_val = float(As)
+            if not math.isfinite(as_val) or as_val <= 0.0:
+                raise ValueError(f"As must be finite and strictly positive, got {As}.")
+            self._input_As: float | None = as_val
+            self._target_sigma8: float | None = None
+        else:
+            s8_val = float(default_s8 if sigma8 is None else sigma8)
+            if not math.isfinite(s8_val) or s8_val <= 0.0:
+                raise ValueError(
+                    f"sigma8 must be finite and strictly positive, got {sigma8}."
+                )
+            self._input_As = None
+            self._target_sigma8 = s8_val
 
         # Shared (mnu, n_massive_neutrinos) invariant validation for all code paths
         mnu_final = float(p["mnu"])
@@ -307,10 +350,6 @@ class Cosmology:
                 f"n_massive_neutrinos must be >= 1 when mnu > 0, got {n_mass_final}."
             )
 
-        self._target_sigma8 = (
-            None if As is not None else float(default_s8 if sigma8 is None else sigma8)
-        )
-        self._input_As = None if As is None else float(As)
         self._cosmo_params = p
         self.H0 = float(p["H0"])
         self.h = self.H0 / 100.0
@@ -339,7 +378,7 @@ class Cosmology:
             )
             warnings.warn(
                 f"Massive neutrinos active (sum m_nu={self.mnu:.4f} eV, "
-                f"n_massive={self.n_massive_neutrinos}): galCIB defines "
+                f"n_massive={self.n_massive_neutrinos}): Cosmology defines "
                 f"Om0={self.Om0:.5f} and Om_z as TOTAL matter (CDM + baryons + "
                 f"massive neutrinos) and pk_grid as P_mm(k, z).{astropy_note} "
                 f"CDM+baryon quantities are stored separately in Ocb0={self.Ocb0:.5f}, "
@@ -416,6 +455,7 @@ class Cosmology:
         if p["w0"] != -1.0 or p["wa"] != 0.0:
             camb_kwargs["w"] = p["w0"]
             camb_kwargs["wa"] = p["wa"]
+            camb_kwargs["dark_energy_model"] = "ppf"
 
         pars = camb.set_params(**camb_kwargs)
         pars.set_matter_power(
@@ -437,6 +477,7 @@ class Cosmology:
             scale = 1.0
             self.sigma8 = s8_raw
             self.As = float(As_init)
+        self.camb_pk_scale = float(scale)
 
         # Background quantities directly from CAMB
         self.Hz = np.asarray(
@@ -512,25 +553,9 @@ class Cosmology:
         # Exact 2D d ln P_cb(k, z) / d ln k via CAMB RectBivariateSpline's
         # analytic dy=1 derivative w.r.t. ln(k) (independent of user Nk
         # resolution, zero BAO spline aliasing, and machine-precision h-invariant).
-        # Note: RectBivariateSpline.__call__(z, ln_k, grid=True) sorts unique
-        # evaluation coordinates internally when grid=True only in older SciPy;
-        # evaluate on np.log(k_phys) with grid=True and verify monotonic z ordering.
-        if np.all(np.diff(self.z) > 0.0):
-            self.dlnpk_dlnk = np.atleast_2d(
-                pk_cb_interp(self.z, np.log(k_phys), dy=1, grid=True)
-            ).astype(np.float64).T
-        else:
-            # Handle unsorted or duplicate z entries safely via ev()
-            ln_k = np.log(k_phys)
-            self.dlnpk_dlnk = np.column_stack(
-                [
-                    np.asarray(
-                        pk_cb_interp.ev(np.full_like(ln_k, float(zi)), ln_k, dy=1),
-                        dtype=np.float64,
-                    )
-                    for zi in self.z
-                ]
-            )
+        self.dlnpk_dlnk = np.atleast_2d(
+            pk_cb_interp(self.z, np.log(k_phys), dy=1, grid=True)
+        ).astype(np.float64).T
 
         # Convert P(k, z) to requested unit convention
         if self.use_little_h:
@@ -575,10 +600,23 @@ class Cosmology:
         )
         mh_phys = self.Mh / self.h if self.use_little_h else self.Mh
 
-        # CosmologyGrid requires Nz >= 2 and NMh >= 2; pad safely when length == 1
+        # CosmologyGrid requires Nz >= 2 and NMh >= 2; pad safely inside CAMB's
+        # evaluated [0, z_max] range when length == 1, and supply dummy w_z /
+        # w_log10Mh (tinker08_hmf only integrates along w_lnk) so unsorted Mh
+        # arrays remain supported.
         pad_z = self.z.size == 1
         pad_m = mh_phys.size == 1
-        z_eval = np.array([self.z[0], self.z[0] + 0.1]) if pad_z else self.z
+        if pad_z:
+            z0 = float(self.z[0])
+            if z0 > 0.0:
+                z_eval = np.array([0.0, z0], dtype=np.float64)
+                z_keep_idx = 1
+            else:
+                z_eval = np.array([0.0, 0.01], dtype=np.float64)
+                z_keep_idx = 0
+        else:
+            z_eval = self.z
+            z_keep_idx = 0
         mh_eval = np.array([mh_phys[0], mh_phys[0] * 10.0]) if pad_m else mh_phys
         if pad_z:
             Hz_eval = np.array([self.Hz[0], self.Hz[0]])
@@ -629,6 +667,8 @@ class Cosmology:
             pk_cb_grid=pk_cb_h,
             dlnpk_dlnk=np.zeros_like(pk_cb_h),
             hmf_grid=np.zeros((mh_eval.size, z_eval.size)),
+            w_log10Mh=np.ones(mh_eval.size, dtype=np.float64),
+            w_z=np.ones(z_eval.size, dtype=np.float64),
             mnu=self.mnu,
             use_little_h=False,
         )
@@ -644,7 +684,7 @@ class Cosmology:
         if pad_m:
             hmf_phys = hmf_phys[:1, :]
         if pad_z:
-            hmf_phys = hmf_phys[:, :1]
+            hmf_phys = hmf_phys[:, z_keep_idx : z_keep_idx + 1]
 
         if self.use_little_h:
             return hmf_phys / (self.h**3)
@@ -679,13 +719,17 @@ class Cosmology:
         return self.Mh / self.h
 
     def to_jax_grid(self) -> Any:
-        """Convert this fixed-cosmology object into an immutable JAX :class:`CosmologyGrid`."""
+        """Convert this fixed-cosmology object into an immutable JAX :class:`CosmologyGrid`.
+
+        Note: :class:`CosmologyGrid` requires strictly positive ``chi`` (i.e. ``z > 0``)
+        and at least 2 grid points along each axis (``Nz, Nk, NMh >= 2``).
+        """
         from .grid import CosmologyGrid
 
         return CosmologyGrid.from_cosmology(self)
 
     def save_grids(self, filename: str) -> None:
-        """Save precomputed cosmology grids to an ``.npz`` archive."""
+        """Save precomputed ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` grids to an ``.npz`` archive."""
         np.savez(
             filename,
             pk=self.pk_grid,
@@ -699,16 +743,23 @@ class Cosmology:
 
     @classmethod
     def load_grids(cls, filename: str) -> "Cosmology":
-        """Load saved cosmology grids from an ``.npz`` archive."""
-        data = np.load(filename)
-        instance = cls.__new__(cls)
-        instance.pk_grid = data["pk"]
-        instance.pk_cb_grid = data["pk_cb"] if "pk_cb" in data else data["pk"]
-        if "dlnpk_dlnk" in data:
-            instance.dlnpk_dlnk = data["dlnpk_dlnk"]
-        instance.z = data["z"]
-        instance.k = data["k"]
-        instance.hmf_grid = data["hmf"]
-        instance.hmf = data["hmf"]
-        instance.Mh = data["Mh"]
+        """Load saved ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` arrays from an ``.npz`` archive.
+
+        Returns a lightweight partial instance holding only the saved grid arrays
+        (not background quantities such as ``chi`` or ``Hz``; ``to_jax_grid()``
+        is not supported on loaded shells).
+        """
+        with np.load(filename) as data:
+            instance = cls.__new__(cls)
+            instance.pk_grid = data["pk"].copy()
+            instance.pk_cb_grid = (
+                data["pk_cb"].copy() if "pk_cb" in data else data["pk"].copy()
+            )
+            if "dlnpk_dlnk" in data:
+                instance.dlnpk_dlnk = data["dlnpk_dlnk"].copy()
+            instance.z = data["z"].copy()
+            instance.k = data["k"].copy()
+            instance.hmf_grid = data["hmf"].copy()
+            instance.hmf = instance.hmf_grid
+            instance.Mh = data["Mh"].copy()
         return instance

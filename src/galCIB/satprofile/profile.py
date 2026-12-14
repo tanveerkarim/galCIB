@@ -9,8 +9,6 @@ import warnings
 from .default_models import compute_unfw, compute_nfw_exp_mixed
 from .utils import _compute_default_r_delta, _compute_default_concentration, _compute_r_star, _compute_nu, _compute_delta_halo
 
-warnings.simplefilter("once")
-
 class SatProfile:
     """
     Satellite galaxy profile model. Computes u(k, M, z).

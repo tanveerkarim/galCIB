@@ -186,6 +186,19 @@ class CosmologyGrid:
         ``grid.with_overrides(hmf_grid=custom_hmf)``) while preserving pytree
         immutability and re-validating shapes and positivity constraints.
 
+        Automatic derived-field resyncing (when not explicitly overridden):
+        - ``Mh`` -> recomputes ``log10Mh`` and ``w_log10Mh``.
+        - ``z`` -> recomputes ``w_z``; ``k`` -> recomputes ``w_lnk``.
+        - ``Hz``, ``c_km_s``, ``use_little_h``, or ``H0`` (when
+          ``use_little_h=True``) -> recomputes ``dchi_dz`` and ``geom_factor``.
+        - ``chi`` or ``dchi_dz`` -> recomputes ``geom_factor``.
+        - ``pk_grid`` -> updates ``pk_cb_grid`` **only** when ``mnu == 0``
+          (massless grids); on massive-neutrino grids (``mnu > 0``),
+          ``self.pk_cb_grid`` is preserved untouched unless ``pk_cb_grid`` is
+          also explicitly passed.
+        - ``Om0``, ``Ocb0``, ``Onu0``, ``mean_density0``, ``mean_cb_density0``
+          are preserved verbatim unless explicitly overridden.
+
         Args:
             **kwargs: Subset of :meth:`from_arrays` keyword arguments to override.
 
@@ -234,20 +247,44 @@ class CosmologyGrid:
                 f"Unknown CosmologyGrid override field(s): {sorted(unknown)}."
             )
 
+        eff_use_little_h = bool(kwargs.get("use_little_h", self.use_little_h))
+        recompute_dchi = (
+            "dchi_dz" not in kwargs
+            and (
+                "Hz" in kwargs
+                or "c_km_s" in kwargs
+                or "use_little_h" in kwargs
+                or (eff_use_little_h and "H0" in kwargs)
+            )
+        )
+        recompute_geom = "geom_factor" not in kwargs and (
+            "chi" in kwargs or "dchi_dz" in kwargs or recompute_dchi
+        )
+
+        # On massless grids (mnu == 0), overriding pk_grid without pk_cb_grid
+        # keeps pk_cb_grid in sync; on massive-neutrino grids (mnu > 0),
+        # preserve self.pk_cb_grid so P_cb is never silently clobbered.
+        if "pk_grid" in kwargs and "pk_cb_grid" not in kwargs:
+            eff_mnu = jnp.asarray(kwargs.get("mnu", self.mnu), dtype=jnp.float64)
+            new_pk = jnp.asarray(kwargs["pk_grid"], dtype=jnp.float64)
+            if new_pk.shape == self.pk_cb_grid.shape:
+                pk_cb_val: Any = jnp.where(eff_mnu == 0.0, new_pk, self.pk_cb_grid)
+            else:
+                pk_cb_val = self.pk_cb_grid
+        else:
+            pk_cb_val = self.pk_cb_grid
+
         base: dict[str, Any] = {
             "z": self.z,
             "k": self.k,
             "Mh": self.Mh,
-            "log10Mh": None if ("Mh" in kwargs and "log10Mh" not in kwargs) else self.log10Mh,
-            "chi": self.chi,
-            "dchi_dz": None if ("Hz" in kwargs and "dchi_dz" not in kwargs) else self.dchi_dz,
-            "Hz": self.Hz,
-            "geom_factor": (
-                None
-                if (("chi" in kwargs or "Hz" in kwargs or "dchi_dz" in kwargs)
-                    and "geom_factor" not in kwargs)
-                else self.geom_factor
+            "log10Mh": (
+                None if ("Mh" in kwargs and "log10Mh" not in kwargs) else self.log10Mh
             ),
+            "chi": self.chi,
+            "dchi_dz": None if recompute_dchi else self.dchi_dz,
+            "Hz": self.Hz,
+            "geom_factor": None if recompute_geom else self.geom_factor,
             "H0": self.H0,
             "Om0": self.Om0,
             "Ode0": self.Ode0,
@@ -256,9 +293,7 @@ class CosmologyGrid:
             "rho_crit": self.rho_crit,
             "mean_density0": self.mean_density0,
             "pk_grid": self.pk_grid,
-            "pk_cb_grid": (
-                None if ("pk_grid" in kwargs and "pk_cb_grid" not in kwargs) else self.pk_cb_grid
-            ),
+            "pk_cb_grid": pk_cb_val,
             "dlnpk_dlnk": self.dlnpk_dlnk,
             "hmf_grid": self.hmf_grid,
             "Ocb0": self.Ocb0,
@@ -387,12 +422,12 @@ class CosmologyGrid:
                 f"z, k, Mh must each have length >= 2; got Nz={nz}, Nk={nk}, NMh={nm}."
             )
 
-        # Validate positivity of k and Mh when concrete (skip under jax.jit/grad).
+        # Validate positivity and finiteness of k and Mh when concrete (skip under jax.jit/grad).
         try:
-            if bool(jnp.any(k_a <= 0.0)):
-                raise ValueError("CosmologyGrid.k must be strictly positive.")
-            if bool(jnp.any(Mh_a <= 0.0)):
-                raise ValueError("CosmologyGrid.Mh must be strictly positive.")
+            if bool(jnp.any(~jnp.isfinite(k_a) | (k_a <= 0.0))):
+                raise ValueError("CosmologyGrid.k must be finite and strictly positive.")
+            if bool(jnp.any(~jnp.isfinite(Mh_a) | (Mh_a <= 0.0))):
+                raise ValueError("CosmologyGrid.Mh must be finite and strictly positive.")
         except jax.errors.TracerBoolConversionError:
             pass
 
@@ -485,13 +520,17 @@ class CosmologyGrid:
                     f"CosmologyGrid.{name} expected shape {exp_shape}, got {arr.shape}."
                 )
 
-        # Validate positivity of chi, Hz, densities, and non-negativity of mnu when concrete.
+        # Validate positivity & finiteness of chi, Hz, H0, Om0, and mnu >= 0 when concrete.
         try:
-            if bool(jnp.any(chi_a <= 0.0)):
-                raise ValueError("CosmologyGrid.chi must be strictly positive.")
-            if bool(jnp.any(Hz_a <= 0.0)):
-                raise ValueError("CosmologyGrid.Hz must be strictly positive.")
-            if bool(mnu_a < 0.0) or not bool(jnp.isfinite(mnu_a)):
+            if bool(jnp.any(~jnp.isfinite(chi_a) | (chi_a <= 0.0))):
+                raise ValueError("CosmologyGrid.chi must be finite and strictly positive.")
+            if bool(jnp.any(~jnp.isfinite(Hz_a) | (Hz_a <= 0.0))):
+                raise ValueError("CosmologyGrid.Hz must be finite and strictly positive.")
+            if not bool(jnp.isfinite(H0_a)) or bool(H0_a <= 0.0):
+                raise ValueError("CosmologyGrid.H0 must be finite and strictly positive.")
+            if not bool(jnp.isfinite(Om0_a)) or bool(Om0_a <= 0.0):
+                raise ValueError("CosmologyGrid.Om0 must be finite and strictly positive.")
+            if not bool(jnp.isfinite(mnu_a)) or bool(mnu_a < 0.0):
                 raise ValueError("CosmologyGrid.mnu must be finite and >= 0.")
         except jax.errors.TracerBoolConversionError:
             pass

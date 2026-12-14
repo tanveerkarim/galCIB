@@ -206,7 +206,11 @@ def _validate_positive_finite(name: str, value: float) -> float:
 
 
 def _eval_tinker08_spline(log10_delta: Array, param_name: str) -> Array:
-    """Evaluate C^2 natural cubic spline for a Tinker+2008 Table 2 parameter."""
+    """Evaluate C^2 natural cubic spline for a Tinker+2008 Table 2 parameter.
+
+    Preserves ``NaN`` in both primal and automatic derivatives without leaking
+    ``NaN`` across valid sibling elements in vectorized batches.
+    """
     knots = jnp.asarray(_TINKER08_LOG10_DELTA_KNOTS, dtype=jnp.float64)
     c3, c2, c1, c0 = (
         jnp.asarray(c, dtype=jnp.float64) for c in _TINKER08_SPLINES[param_name]
@@ -214,7 +218,10 @@ def _eval_tinker08_spline(log10_delta: Array, param_name: str) -> Array:
     lo = knots[0]
     hi = knots[-1]
     is_nan = jnp.isnan(log10_delta)
-    x_clamped = jnp.where(is_nan, jnp.nan, jnp.clip(log10_delta, lo, hi))
+    # Propagate traced NaN via x_nan * x_nan (primal=NaN, grad=2*NaN=NaN) while
+    # keeping valid sibling elements finite (x_nan=1.0 -> grad contribution 0.0).
+    x_nan = jnp.where(is_nan, log10_delta, 1.0)
+    x_clamped = jnp.where(is_nan, x_nan * x_nan, jnp.clip(log10_delta, lo, hi))
     x_search = jnp.where(is_nan, lo, jnp.clip(log10_delta, lo, hi))
     idx = jnp.clip(
         jnp.searchsorted(knots, x_search, side="right") - 1, 0, c0.shape[0] - 1
@@ -390,14 +397,17 @@ def _weighted_pk_integrand(grid: CosmologyGrid, *, use_cb: bool) -> Array:
 
 
 def _safe_sqrt_variance(integ: Array) -> Array:
-    """Double-``jnp.where`` guarded ``sqrt(integ)`` preserving ``+inf`` and ``NaN``."""
+    """Double-``jnp.where`` guarded ``sqrt(integ)`` preserving ``+inf`` and traced ``NaN``."""
     is_finite = jnp.isfinite(integ)
     is_pos_finite = (integ > 0.0) & is_finite
     safe_integ = jnp.where(is_pos_finite, integ, 1.0)
+    is_nan = jnp.isnan(integ)
+    integ_nan = jnp.where(is_nan, integ, 1.0)
+    nan_prop = jnp.where(is_nan, integ_nan * integ_nan, jnp.nan)
     non_pos_or_nonfinite = jnp.where(
         is_finite,
         0.0,
-        jnp.where(integ > 0.0, jnp.inf, jnp.nan),
+        jnp.where(integ > 0.0, jnp.inf, nan_prop),
     )
     return jnp.where(is_pos_finite, jnp.sqrt(safe_integ), non_pos_or_nonfinite)
 
@@ -511,12 +521,15 @@ def sigma_R_and_dln_sigma_dlnM(
     sigma = _safe_sqrt_variance(sigma2)
     is_pos_finite = (sigma2 > 0.0) & jnp.isfinite(sigma2)
     safe_sigma2 = jnp.where(is_pos_finite, sigma2, 1.0)
+    is_nan_s2 = jnp.isnan(sigma2)
+    s2_nan = jnp.where(is_nan_s2, sigma2, 1.0)
+    nan_s2_prop = jnp.where(is_nan_s2, s2_nan * s2_nan, jnp.nan)
     # dln(sigma)/dln(M) = (1/3) * (1/(2*sigma^2)) * (2 * half_dsigma2_dlnR)
     #                   = half_dsigma2_dlnR / (3 * sigma^2)
     dln_sig_dlnM = jnp.where(
         is_pos_finite,
         half_dsigma2_dlnR / (3.0 * safe_sigma2),
-        jnp.where(jnp.isfinite(sigma2), 0.0, jnp.nan),
+        jnp.where(jnp.isfinite(sigma2), 0.0, nan_s2_prop),
     )
     return sigma, dln_sig_dlnM
 
@@ -577,12 +590,18 @@ def tinker08_multiplicity(
     At ``delta_h=200.0, delta_wrt="mean"`` (``200m``), exact Table 2 values
     ``(A_0=0.186, a_0=1.47, b_0=2.57, c_0=1.19)`` are used. For non-200m
     overdensities or ``delta_wrt="crit"`` (``\\Delta_m(z) = \\Delta_h / \\Omega(z)``),
-    Table 2 parameters are interpolated via a ``C^2`` natural cubic spline in
-    ``log10(Delta_m)`` across ``[200, 3200]`` (clamped at boundaries) and a
-    ``UserWarning`` is emitted so the interpolation caveat is explicit.
+    Table 2 parameters are interpolated via a ``C^2`` natural cubic spline
+    (``S''(x_0) = S''(x_{-1}) = 0`` boundary conditions) in ``log10(Delta_m)``
+    across ``[200, 3200]`` (clamped at boundaries) and a ``UserWarning`` is
+    emitted so the interpolation caveat is explicit. Note that external codes
+    using piecewise-linear or not-a-knot splines can differ by ~0.3-1.5% on
+    Table 2 parameters between knots near the boundaries, while all knots
+    (including ``200m``) match Tinker+2008 Table 2 identically.
 
-    Evaluated in log-space via ``jax.nn.softplus`` to prevent ``inf * 0 = NaN``
-    at small ``sigma`` and guarantee clean 1st/2nd/3rd-order autodiff.
+    Evaluated in log-space via ``jax.nn.softplus`` (avoiding ``sigma / b``
+    overflow and ``inf * 0 = NaN`` at small ``sigma``) to guarantee clean
+    1st/2nd/3rd-order forward and reverse automatic derivatives across
+    ``sigma in [0, inf]``.
 
     Args:
         sigma: RMS fluctuation ``sigma(M_h, z)`` of shape ``(NMh, Nz)`` (or any
@@ -662,9 +681,10 @@ def tinker08_multiplicity(
                         UserWarning,
                         stacklevel=2,
                     )
-        except jax.errors.TracerBoolConversionError:
-            pass
-        except TypeError:
+        except (
+            jax.errors.TracerBoolConversionError,
+            jax.errors.ConcretizationTypeError,
+        ):
             pass
 
     # Guard Delta_m > 75 (Tinker+2008 Eq. 8 singularity at Delta_m = 75)
@@ -683,31 +703,56 @@ def tinker08_multiplicity(
     # Guard 1 + z > 0 for clean AD and NaN propagation
     opz = 1.0 + z_b
     opz_valid = (opz > 0.0) & jnp.isfinite(opz)
-    opz_safe = jnp.where(opz_valid, opz, 1.0)
+    z_safe = jnp.where(opz_valid, z_b, 0.0)
+    log_opz = jnp.log1p(z_safe)
 
-    A = A0 * jnp.power(opz_safe, -0.14)
-    a = a0 * jnp.power(opz_safe, -0.06)
-    b = b0 * jnp.power(opz_safe, -alpha)
+    log_A = jnp.log(A0) - 0.14 * log_opz
+    A = jnp.exp(log_A)
+    a = a0 * jnp.exp(-0.06 * log_opz)
+    log_b = jnp.log(b0) - alpha * log_opz
     c = c0
 
-    # Double-jnp.where guard + log-space softplus avoids inf * 0 = NaN at small sigma
-    sig_pos_finite = (sig_arr > 0.0) & jnp.isfinite(sig_arr)
-    sig_safe = jnp.where(sig_pos_finite, sig_arr, 1.0)
+    # For 0 <= sigma <= 1e-10, c / sigma^2 >= 1.19e20 >> 750 so f(sigma, z) and
+    # all finite-order derivatives vanish identically to 0.0 in float64 while
+    # keeping sigma^6 >= 1e-60 above underflow (eliminates 0 * Inf = NaN in
+    # 1st/2nd/3rd-order fwd/rev AD). Separating log(sigma) - log_b also avoids
+    # sigma / b overflow for large sigma and large z.
+    sig_active = (sig_arr > 1.0e-10) & jnp.isfinite(sig_arr)
+    sig_zero_reg = (sig_arr >= 0.0) & (sig_arr <= 1.0e-10)
+    sig_safe = jnp.where(sig_active, sig_arr, 1.0)
 
-    log_term = jax.nn.softplus(-a * jnp.log(sig_safe / b))
-    log_f = jnp.log(A) + log_term - c / (sig_safe * sig_safe)
+    log_term = jax.nn.softplus(-a * (jnp.log(sig_safe) - log_b))
+    log_f = log_A + log_term - c / (sig_safe * sig_safe)
     f_valid = jnp.exp(log_f)
 
+    # Propagate traced NaN in both primal and AD without leaking into valid siblings.
+    sig_is_nan = jnp.isnan(sig_arr)
+    sig_nan = jnp.where(sig_is_nan, sig_arr, 1.0)
+    sig_nan_prop = jnp.where(sig_is_nan, sig_nan * sig_nan, jnp.nan)
+
     f_sig = jnp.where(
-        sig_pos_finite,
+        sig_active,
         f_valid,
         jnp.where(
-            sig_arr == 0.0,
+            sig_zero_reg,
             0.0,
-            jnp.where(jnp.isposinf(sig_arr), A, jnp.nan),
+            jnp.where(jnp.isposinf(sig_arr), A, sig_nan_prop),
         ),
     )
-    return jnp.where(dm_valid & opz_valid, f_sig, jnp.nan)
+
+    domain_ok = dm_valid & opz_valid
+    # Preserve traced NaN from z or delta_m when domain_ok is False
+    z_is_nan = jnp.isnan(z_b)
+    dm_is_nan = jnp.isnan(delta_m)
+    z_nan = jnp.where(z_is_nan, z_b, 1.0)
+    dm_nan = jnp.where(dm_is_nan, delta_m, 1.0)
+    domain_nan_prop = jnp.where(
+        z_is_nan | dm_is_nan,
+        jnp.where(z_is_nan, z_nan * z_nan, 0.0)
+        + jnp.where(dm_is_nan, dm_nan * dm_nan, 0.0),
+        jnp.nan,
+    )
+    return jnp.where(domain_ok, f_sig, domain_nan_prop)
 
 
 def tinker08_hmf(
@@ -809,6 +854,10 @@ def diemer_kravtsov_concentration(
         DK15 Table 3 is calibrated specifically for ``c_200c``
         (``delta_h=200.0``). Do not pair this output with a non-200c radius
         ``R_{Delta,c}`` without an explicit NFW mass-definition conversion.
+        Note also that ``grid.dlnpk_dlnk`` stores the CDM+baryon slope
+        ``d ln P_cb / d ln k`` (consistent with Castorina+2014 ``use_cb=True``);
+        setting ``use_cb=False`` on a massive-neutrino grid still interpolates
+        ``grid.dlnpk_dlnk`` for ``n(k_R, z)``.
 
     Args:
         grid: :class:`CosmologyGrid`.
