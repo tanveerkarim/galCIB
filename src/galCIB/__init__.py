@@ -1,7 +1,25 @@
 from .cosmology import Cosmology, CosmologyGrid
 from .survey import Survey
-from .galaxy import get_hod_model, register_hod_model  # triggers model registration
-from .galaxy import HODModel
+from .galaxy import HODModel, get_hod_model, register_hod_model  # legacy registration
+from .physics.galaxy import (
+    HOD_REGISTRY,
+    GalaxySummary,
+    HODObject,
+    HODOccupation,
+    comoving_volume_per_z_deg2,
+    dndz_per_deg2_from_nbar,
+    effective_galaxy_bias,
+    evaluate_hod,
+    galaxy_dndz_per_deg2,
+    galaxy_number_density,
+    galaxy_summary,
+    mean_halo_mass,
+    nbar_from_dndz_per_deg2,
+    normalize_occupation_to_dndz,
+    rescale_hod_to_dndz,
+    resolve_dndz_per_deg2,
+    satellite_fraction,
+)
 from .cib import get_sfr_model, get_snu_model
 from .cib import CIBModel, SFRModel, SnuModel
 from .satprofile import SatProfile
@@ -21,6 +39,23 @@ __all__ = [
     "CosmologyGrid",
     "Survey",
     "HODModel",
+    "HODObject",
+    "HODOccupation",
+    "HOD_REGISTRY",
+    "evaluate_hod",
+    "GalaxySummary",
+    "comoving_volume_per_z_deg2",
+    "resolve_dndz_per_deg2",
+    "nbar_from_dndz_per_deg2",
+    "dndz_per_deg2_from_nbar",
+    "galaxy_dndz_per_deg2",
+    "galaxy_number_density",
+    "effective_galaxy_bias",
+    "satellite_fraction",
+    "mean_halo_mass",
+    "galaxy_summary",
+    "normalize_occupation_to_dndz",
+    "rescale_hod_to_dndz",
     "CIBModel",
     "SFRModel",
     "SnuModel",
