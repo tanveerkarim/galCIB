@@ -24,11 +24,12 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 from astropy import units as u
-from astropy.cosmology import Planck18
+from astropy.cosmology import FlatLambdaCDM, Flatw0waCDM, Planck18
 from scipy.integrate import quad as scipy_quad
 from scipy.interpolate import CubicSpline
 
 from galCIB.cosmology import Cosmology
+from galCIB.cosmology.cosmology import _extract_params_from_astropy
 from galCIB.cosmology.grid import CosmologyGrid
 from galCIB.halo import (
     compute_halo_structure,
@@ -43,6 +44,7 @@ from galCIB.halo import (
     tinker08_multiplicity,
     tophat_window,
 )
+from galCIB.halo.structure import _eval_tinker08_spline
 from galCIB.numerics import enable_x64
 from galCIB.physics.galaxy import (
     ZHENG05_HOD_SPEC,
@@ -802,6 +804,123 @@ class TestTinker08MultiplicityAndHMF:
             ) / (2.0 * eps_ocb)
         npt.assert_allclose(grad_ocb, fd_ocb, rtol=1.0e-7)
 
+    def test_tinker08_extreme_small_huge_and_nan_ad_regressions(self):
+        """Regression tests for 1st/2nd/3rd fwd/rev AD at tiny/huge sigma & NaN grad."""
+        z0 = jnp.float64(0.5)
+
+        def f_sig(s):
+            return tinker08_multiplicity(
+                s, z0, delta_h=200.0, delta_wrt="mean", _warn_interp=False
+            )
+
+        # 1. Small sigma: [1.0, 1e-300, 1e-150, 1e-80, 0.0]
+        # 1st/2nd/3rd forward (jvp) and reverse (grad) derivatives must be strictly
+        # finite with zero 0 * Inf = NaN leakage.
+        sig_vec = jnp.array([1.0, 1.0e-300, 1.0e-150, 1.0e-80, 0.0], dtype=jnp.float64)
+        ones_vec = jnp.ones_like(sig_vec)
+
+        def jvp1(x):
+            return jax.jvp(f_sig, (x,), (ones_vec,))[1]
+
+        def jvp2(x):
+            return jax.jvp(jvp1, (x,), (ones_vec,))[1]
+
+        def jvp3(x):
+            return jax.jvp(jvp2, (x,), (ones_vec,))[1]
+
+        fwd_d1 = np.asarray(jax.jit(jvp1)(sig_vec))
+        fwd_d2 = np.asarray(jax.jit(jvp2)(sig_vec))
+        fwd_d3 = np.asarray(jax.jit(jvp3)(sig_vec))
+        for arr in (fwd_d1, fwd_d2, fwd_d3):
+            assert np.all(np.isfinite(arr))
+            npt.assert_array_equal(arr[1:], np.zeros(4, dtype=np.float64))
+
+        rev_d1_fn = jax.jit(jax.vmap(jax.grad(f_sig)))
+        rev_d2_fn = jax.jit(jax.vmap(jax.grad(jax.grad(f_sig))))
+        rev_d3_fn = jax.jit(jax.vmap(jax.grad(jax.grad(jax.grad(f_sig)))))
+        rev_d1 = np.asarray(rev_d1_fn(sig_vec))
+        rev_d2 = np.asarray(rev_d2_fn(sig_vec))
+        rev_d3 = np.asarray(rev_d3_fn(sig_vec))
+        for fwd, rev in ((fwd_d1, rev_d1), (fwd_d2, rev_d2), (fwd_d3, rev_d3)):
+            assert np.all(np.isfinite(rev))
+            npt.assert_allclose(rev, fwd, rtol=1.0e-13, atol=1.0e-15)
+            npt.assert_array_equal(rev[1:], np.zeros(4, dtype=np.float64))
+
+        # 2. Huge sigma = 1e300, z = 1e300 under delta_wrt="crit" (no sigma / b overflow)
+        def f_crit_all(s, z_v, om_v):
+            return tinker08_multiplicity(
+                s,
+                z_v,
+                delta_h=200.0,
+                delta_wrt="crit",
+                Om_z=om_v,
+                _warn_interp=False,
+            )
+
+        val_huge, (g_s_huge, g_z_huge, g_om_huge) = jax.jit(
+            jax.value_and_grad(f_crit_all, argnums=(0, 1, 2))
+        )(jnp.float64(1.0e300), jnp.float64(1.0e300), jnp.float64(0.5))
+        assert math.isfinite(float(val_huge)) and float(val_huge) >= 0.0
+        assert math.isfinite(float(g_s_huge))
+        assert math.isfinite(float(g_z_huge))
+        assert math.isfinite(float(g_om_huge))
+
+        # 3. NaN gradient propagation (scalar NaN -> grad NaN, not 0.0; zero sibling leak)
+        for pname in ("A0", "a0", "b0", "c0"):
+            sp_fn = lambda x, _p=pname: _eval_tinker08_spline(x, _p)  # noqa: E731
+            g_sp_nan = float(jax.grad(sp_fn)(jnp.float64(jnp.nan)))
+            assert math.isnan(g_sp_nan), f"_eval_tinker08_spline({pname}) grad at NaN was {g_sp_nan}"
+
+        sp_batch = jnp.array([math.log10(400.0), jnp.nan], dtype=jnp.float64)
+        sp_vals = np.asarray(_eval_tinker08_spline(sp_batch, "A0"))
+        assert math.isfinite(sp_vals[0]) and math.isnan(sp_vals[1])
+        sp_d1_ref = float(
+            jax.grad(lambda x: _eval_tinker08_spline(x, "A0"))(
+                jnp.float64(math.log10(400.0))
+            )
+        )
+        g_sp_vmap = np.asarray(
+            jax.vmap(jax.grad(lambda x: _eval_tinker08_spline(x, "A0")))(sp_batch)
+        )
+        assert math.isfinite(g_sp_vmap[0]) and math.isnan(g_sp_vmap[1])
+        npt.assert_allclose(g_sp_vmap[0], sp_d1_ref, rtol=1.0e-14)
+        g_sp_slice = np.asarray(
+            jax.grad(lambda x: _eval_tinker08_spline(x, "A0")[0])(sp_batch)
+        )
+        assert math.isfinite(g_sp_slice[0]) and g_sp_slice[0] != 0.0
+        npt.assert_allclose(g_sp_slice[0], sp_d1_ref, rtol=1.0e-14)
+
+        # Scalar NaN gradients on tinker08_multiplicity w.r.t. sigma, z, and Om_z
+        assert math.isnan(float(jax.grad(f_sig)(jnp.float64(jnp.nan))))
+        assert math.isnan(
+            float(
+                jax.grad(
+                    lambda zv: tinker08_multiplicity(
+                        jnp.float64(1.0), zv, _warn_interp=False
+                    )
+                )(jnp.float64(jnp.nan))
+            )
+        )
+        assert math.isnan(
+            float(
+                jax.grad(
+                    lambda omv: f_crit_all(
+                        jnp.float64(1.0), jnp.float64(0.5), omv
+                    )
+                )(jnp.float64(jnp.nan))
+            )
+        )
+
+        # Vectorized [1.0, NaN] keeps index 0 finite with zero cross-element NaN leak
+        sig_nan_vec = jnp.array([1.0, jnp.nan], dtype=jnp.float64)
+        vmap_g = np.asarray(rev_d1_fn(sig_nan_vec))
+        assert math.isfinite(vmap_g[0]) and math.isnan(vmap_g[1])
+        npt.assert_allclose(vmap_g[0], fwd_d1[0], rtol=1.0e-14)
+
+        slice_g = np.asarray(jax.grad(lambda s: f_sig(s)[0])(sig_nan_vec))
+        assert math.isfinite(slice_g[0]) and slice_g[0] != 0.0
+        npt.assert_allclose(slice_g[0], fwd_d1[0], rtol=1.0e-14)
+
 
 # =============================================================================
 # 3. Massive-neutrino physics (Castorina+2014 / Costanzi+2013 & Direct CAMB)
@@ -909,12 +1028,7 @@ class TestMassiveNeutrinoPhysicsAndCAMB:
         assert spread_30 > 3.0 * spread_06
 
     def test_2d_dlnpk_dlnk_matches_camb_fd(self, camb_grids):
-        """Cosmology.dlnpk_dlnk should match CAMB's continuous d ln P_cb / d ln k.
-
-        Pins BAO-wiggle aliasing if Cosmology._load_camb differentiates a coarse
-        user-grid CubicSpline rather than differentiating CAMB's continuous
-        pk_cb_interp directly (e.g. via central FD at k * exp(+-eps)).
-        """
+        """Cosmology.dlnpk_dlnk (CAMB analytic RectBivariateSpline dy=1) matches FD < 1e-5."""
         zs = camb_grids["zs"]
         ks = camb_grids["ks"]
         eps = 1.0e-4
@@ -935,7 +1049,7 @@ class TestMassiveNeutrinoPhysicsAndCAMB:
             pk_m = np.atleast_2d(pk_interp.P(zs, ks * math.exp(-eps))).T
             dlnp_fd = (np.log(pk_p) - np.log(pk_m)) / (2.0 * eps)
 
-            npt.assert_allclose(cosmo.dlnpk_dlnk, dlnp_fd, rtol=1.0e-3, atol=1.0e-3)
+            npt.assert_allclose(cosmo.dlnpk_dlnk, dlnp_fd, rtol=1.0e-5, atol=1.0e-5)
 
     def test_use_cb_bit_identical_when_massless_and_castorina14_direction_when_massive(
         self, camb_grids
@@ -1103,3 +1217,107 @@ class TestMassiveNeutrinoPhysicsAndCAMB:
                 float(loss_joint_jit(theta0 + e)) - float(loss_joint_jit(theta0 - e))
             ) / (2.0 * eps)
         npt.assert_allclose(g_ad, g_fd, rtol=1.0e-8, atol=1.0e-10)
+
+    def test_neutrino_hierarchy_classification_and_override(self):
+        """Quasi-degenerate normal vs inverted classification & n_massive_neutrinos override."""
+        # Quasi-degenerate normal hierarchy: m3 - m2 = 0.0271 > m2 - m1 = 0.0012
+        astro_qdn = FlatLambdaCDM(
+            H0=67.66,
+            Om0=0.30966,
+            Ob0=0.04897,
+            Tcmb0=2.7255,
+            Neff=3.046,
+            m_nu=np.array([0.030, 0.0312, 0.0583]) * u.eV,
+        )
+        p_qdn = _extract_params_from_astropy(
+            astro_qdn, mnu_override=None, n_massive_override=None
+        )
+        assert p_qdn["neutrino_hierarchy"] == "normal"
+        assert p_qdn["n_massive_neutrinos"] == 3
+        npt.assert_allclose(p_qdn["mnu"], 0.1195, rtol=1.0e-12)
+
+        # Inverted hierarchy: m3 - m2 = 0.001 < m2 - m1 = 0.05
+        astro_inv = FlatLambdaCDM(
+            H0=67.66,
+            Om0=0.30966,
+            Ob0=0.04897,
+            Tcmb0=2.7255,
+            Neff=3.046,
+            m_nu=np.array([0.0, 0.05, 0.051]) * u.eV,
+        )
+        p_inv = _extract_params_from_astropy(
+            astro_inv, mnu_override=None, n_massive_override=None
+        )
+        assert p_inv["neutrino_hierarchy"] == "inverted"
+        assert p_inv["n_massive_neutrinos"] == 2
+        npt.assert_allclose(p_inv["mnu"], 0.101, rtol=1.0e-12)
+
+        # Explicit n_massive_neutrinos=1 override on inverted Astropy cosmology must
+        # reset neutrino_hierarchy="degenerate" and pass num_nu_massive == 1 to CAMB.
+        p_ovr = _extract_params_from_astropy(
+            astro_inv, mnu_override=None, n_massive_override=1
+        )
+        assert p_ovr["neutrino_hierarchy"] == "degenerate"
+        assert p_ovr["n_massive_neutrinos"] == 1
+
+        zs_tiny = np.array([0.5, 1.0], dtype=np.float64)
+        ks_tiny = np.geomspace(1.0e-3, 1.0, 15)
+        mh_tiny = np.geomspace(1.0e12, 1.0e14, 5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            cosmo_ovr = Cosmology(
+                zs_tiny,
+                ks_tiny,
+                mh_tiny,
+                astropy_cosmo=astro_inv,
+                n_massive_neutrinos=1,
+                camb_kmax=2.0,
+            )
+        assert cosmo_ovr._cosmo_params["neutrino_hierarchy"] == "degenerate"
+        assert cosmo_ovr.n_massive_neutrinos == 1
+        assert cosmo_ovr.camb_params.num_nu_massive == 1
+        assert np.all(np.isfinite(cosmo_ovr.pk_grid)) and np.all(cosmo_ovr.pk_grid > 0.0)
+        assert np.all(np.isfinite(cosmo_ovr.hmf_grid)) and np.all(cosmo_ovr.hmf_grid > 0.0)
+
+    def test_w0wa_phantom_crossing_camb_ppf(self):
+        """w0waCDM crossing w(z) = -1 (w0=-0.8, wa=-0.6) succeeds via CAMB PPF dark energy."""
+        astro_w0wa = Flatw0waCDM(
+            H0=67.66,
+            Om0=0.30966,
+            Ob0=0.04897,
+            w0=-0.8,
+            wa=-0.6,
+            Tcmb0=2.7255,
+            Neff=3.046,
+            m_nu=np.array([0.0, 0.0, 0.06]) * u.eV,
+        )
+        # w(z=0.2) = -0.9 > -1, w(z=0.5) = -1.0, w(z=1.5) = -1.16 < -1
+        zs_w = np.array([0.2, 0.5, 1.5], dtype=np.float64)
+        ks_w = np.geomspace(1.0e-3, 2.0, 21)
+        mh_w = np.geomspace(1.0e12, 1.0e14, 7)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            cosmo_w = Cosmology(
+                zs_w,
+                ks_w,
+                mh_w,
+                astropy_cosmo=astro_w0wa,
+                camb_kmax=5.0,
+            )
+
+        assert np.all(np.isfinite(cosmo_w.pk_grid)) and np.all(cosmo_w.pk_grid > 0.0)
+        assert np.all(np.isfinite(cosmo_w.pk_cb_grid)) and np.all(cosmo_w.pk_cb_grid > 0.0)
+        assert np.all(np.isfinite(cosmo_w.hmf_grid)) and np.all(cosmo_w.hmf_grid > 0.0)
+
+        # Background agreement with Astropy Flatw0waCDM across the phantom crossing
+        npt.assert_allclose(
+            cosmo_w.Hz,
+            astro_w0wa.H(zs_w).to_value(u.km / u.s / u.Mpc),
+            rtol=2.0e-4,
+        )
+        npt.assert_allclose(
+            cosmo_w.chi,
+            astro_w0wa.comoving_distance(zs_w).to_value(u.Mpc),
+            rtol=2.0e-4,
+        )

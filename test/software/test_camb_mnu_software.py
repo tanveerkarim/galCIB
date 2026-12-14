@@ -47,6 +47,7 @@ from galCIB.halo import (
     tinker08_multiplicity,
 )
 from galCIB.numerics import enable_x64
+from galCIB.satprofile import SatProfile
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +246,9 @@ class TestCosmologyPresetsAndDefaults:
         assert cosmo.sigma8 == pytest.approx(0.8102)
         assert cosmo.ns == pytest.approx(0.9665)
         assert cosmo.use_little_h is False
+        assert cosmo.camb_pk_scale == pytest.approx(
+            (cosmo.sigma8 / cosmo.camb_results.get_sigma8_0()) ** 2, rel=1e-14
+        )
 
         assert cosmo.Onu0 > 0.0
         assert cosmo.Om0 == pytest.approx(cosmo.Ocb0 + cosmo.Onu0, rel=1e-12)
@@ -283,6 +287,10 @@ class TestCosmologyPresetsAndDefaults:
         assert "Massive neutrinos active" in msg
         assert "Astropy's cosmo.Om0" not in msg
         assert cosmo.preset == "planck18"
+        assert cosmo.ns == pytest.approx(COSMOLOGY_PRESETS["planck18"]["ns"])
+        assert cosmo.camb_pk_scale == pytest.approx(
+            (cosmo.sigma8 / cosmo.camb_results.get_sigma8_0()) ** 2, rel=1e-14
+        )
         assert cosmo.mnu == pytest.approx(0.06)
         assert cosmo.n_massive_neutrinos == 1
         assert cosmo.Onu0 > 0.0
@@ -549,17 +557,52 @@ class TestCosmologyValidationErrors:
             Cosmology(_TINY_ZS, bad_ks, _TINY_MH, preset="planck18_massless")
 
     @pytest.mark.parametrize(
-        "bad_zs",
+        "bad_zs,pattern",
         [
-            np.array([-0.1, 0.5]),  # negative
-            np.array([0.5, np.inf]),  # non-finite
-            np.array([], dtype=np.float64),  # empty
-            np.ones((2, 2)),  # 2D
+            (np.array([-0.1, 0.5]), "finite and >= 0"),  # negative
+            (np.array([0.5, np.inf]), "finite and >= 0"),  # non-finite
+            (np.array([1.0, 0.5]), "strictly increasing"),  # unsorted / descending
+            (np.array([0.5, 0.5, 1.0]), "strictly increasing"),  # duplicate
+            (np.array([], dtype=np.float64), "len\\(zs\\)>=1"),  # empty
+            (np.ones((2, 2)), "1D arrays"),  # 2D
         ],
     )
-    def test_invalid_zs_raises(self, bad_zs):
-        with pytest.raises(ValueError):
+    def test_invalid_zs_raises(self, bad_zs, pattern):
+        with pytest.raises(ValueError, match=pattern):
             Cosmology(bad_zs, _TINY_KS, _TINY_MH, preset="planck18_massless")
+
+    @pytest.mark.parametrize("bad_s8", [0.0, -0.8, float("nan"), float("inf")])
+    def test_invalid_sigma8_raises(self, bad_s8):
+        with pytest.raises(ValueError, match="sigma8"):
+            Cosmology(
+                _TINY_ZS,
+                _TINY_KS,
+                _TINY_MH,
+                preset="planck18_massless",
+                sigma8=bad_s8,
+            )
+
+    @pytest.mark.parametrize("bad_as", [0.0, -2e-9, float("nan"), float("inf")])
+    def test_invalid_As_raises(self, bad_as):
+        with pytest.raises(ValueError, match="As"):
+            Cosmology(
+                _TINY_ZS,
+                _TINY_KS,
+                _TINY_MH,
+                preset="planck18_massless",
+                As=bad_as,
+            )
+
+    @pytest.mark.parametrize("bad_ns", [float("nan"), float("inf"), float("-inf")])
+    def test_invalid_ns_raises(self, bad_ns):
+        with pytest.raises(ValueError, match="ns"):
+            Cosmology(
+                _TINY_ZS,
+                _TINY_KS,
+                _TINY_MH,
+                preset="planck18_massless",
+                ns=bad_ns,
+            )
 
     @pytest.mark.parametrize(
         "bad_mh",
@@ -629,6 +672,53 @@ class TestCosmologyCustomHMFEdgeSizesAndIO:
         assert cosmo_1x1.Mh.shape == (1,)
         assert np.all(np.isfinite(cosmo_1x1.hmf_grid))
         assert np.all(cosmo_1x1.hmf_grid > 0.0)
+
+    def test_z_equals_zero_edge_cases_and_to_jax_grid_error(self):
+        # Nz=1 at z=[0.0]: finite hmf_grid, geom_factor[0] == inf, to_jax_grid raises
+        cosmo_z0 = Cosmology(
+            np.array([0.0]),
+            _TINY_KS,
+            np.array([1e12]),
+            preset="planck18_massless",
+            camb_kmax=_FAST_KMAX,
+        )
+        assert cosmo_z0.chi[0] == 0.0
+        assert np.isinf(cosmo_z0.geom_factor[0])
+        assert np.all(np.isfinite(cosmo_z0.hmf_grid))
+        assert np.all(cosmo_z0.hmf_grid > 0.0)
+        with pytest.raises(ValueError):
+            cosmo_z0.to_jax_grid()
+
+        # Nz=2 including z=0.0: to_jax_grid specifically fails on chi == 0 validation
+        custom_hmf = np.full((2, 2), 1e-4, dtype=np.float64)
+        cosmo_z0_2 = Cosmology(
+            np.array([0.0, 0.5]),
+            _TINY_KS,
+            np.array([1e12, 1e13]),
+            preset="planck18_massless",
+            hmf_grid=custom_hmf,
+            camb_kmax=_FAST_KMAX,
+        )
+        assert cosmo_z0_2.chi[0] == 0.0
+        assert np.isinf(cosmo_z0_2.geom_factor[0])
+        assert np.isfinite(cosmo_z0_2.geom_factor[1])
+        with pytest.raises(ValueError, match="chi"):
+            cosmo_z0_2.to_jax_grid()
+
+    def test_hmf_delta_wrt_crit_forwards_with_warning(self):
+        with pytest.warns(UserWarning, match="cubic-spline interpolates"):
+            cosmo = Cosmology(
+                np.array([0.5, 1.0]),
+                _TINY_KS,
+                np.array([1e12, 1e13]),
+                preset="planck18_massless",
+                hmf_delta_wrt="crit",
+                camb_kmax=_FAST_KMAX,
+            )
+        assert cosmo.hmf_delta_wrt == "crit"
+        assert cosmo.hmf_grid.shape == (2, 2)
+        assert np.all(np.isfinite(cosmo.hmf_grid))
+        assert np.all(cosmo.hmf_grid > 0.0)
 
     def test_nz_160_exceeds_camb_150_redshift_cap(self):
         zs_160 = np.linspace(0.05, 3.0, 160, dtype=np.float64)
@@ -782,6 +872,36 @@ class TestZeroColossusHygiene:
                         )
         assert violations == [], f"Unexpected colossus imports: {violations}"
 
+    def test_no_colossus_imports_in_tests(self):
+        repo_root = Path(galCIB.__file__).resolve().parents[2]
+        test_root = repo_root / "test"
+        assert test_root.exists()
+        violations: list[str] = []
+
+        for py_file in sorted(test_root.rglob("*.py")):
+            rel_parts = py_file.relative_to(test_root).parts
+            if ".ipynb_checkpoints" in rel_parts or "__pycache__" in rel_parts:
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "colossus" or alias.name.startswith(
+                            "colossus."
+                        ):
+                            violations.append(
+                                f"test/{py_file.relative_to(test_root)}:{node.lineno}: "
+                                f"import {alias.name}"
+                            )
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "colossus" or mod.startswith("colossus."):
+                        violations.append(
+                            f"test/{py_file.relative_to(test_root)}:{node.lineno}: "
+                            f"from {mod} import ..."
+                        )
+        assert violations == [], f"Unexpected colossus imports in test/: {violations}"
+
     def test_no_colossus_in_pyproject_toml(self):
         repo_root = Path(galCIB.__file__).resolve().parents[2]
         pyproject = repo_root / "pyproject.toml"
@@ -882,9 +1002,25 @@ class TestCosmologyGridMassiveNeutrinoAndOverrides:
             ("mnu", float("nan")),
             ("mnu", float("inf")),
             ("chi", np.array([0.0, 1000.0, 2000.0])),
+            ("chi", np.array([np.nan, 1000.0, 2000.0])),
+            ("chi", np.array([np.inf, 1000.0, 2000.0])),
             ("Hz", np.array([-70.0, 80.0, 90.0])),
+            ("Hz", np.array([70.0, np.nan, 90.0])),
+            ("Hz", np.array([70.0, np.inf, 90.0])),
             ("k", np.array([0.0, 0.1, 0.5, 1.0, 2.0, 5.0])),
+            ("k", np.array([0.01, np.nan, 0.5, 1.0, 2.0, 5.0])),
+            ("k", np.array([0.01, 0.1, 0.5, 1.0, 2.0, np.inf])),
             ("Mh", np.array([-1e11, 1e12, 1e13, 1e14])),
+            ("Mh", np.array([1e11, np.nan, 1e13, 1e14])),
+            ("Mh", np.array([1e11, 1e12, 1e13, np.inf])),
+            ("H0", 0.0),
+            ("H0", -67.66),
+            ("H0", float("nan")),
+            ("H0", float("inf")),
+            ("Om0", 0.0),
+            ("Om0", -0.3),
+            ("Om0", float("nan")),
+            ("Om0", float("inf")),
         ],
     )
     def test_from_arrays_validation_errors(self, field, bad_value):
@@ -940,10 +1076,18 @@ class TestCosmologyGridMassiveNeutrinoAndOverrides:
         g_h0 = g.with_overrides(H0=70.0)
         assert float(g_h0.h) == pytest.approx(0.70)
 
-        # 6. Overriding pk_grid without pk_cb_grid syncs pk_cb_grid to new pk_grid
+        # 6. On a massive-neutrino grid (mnu > 0), overriding pk_grid without
+        #    pk_cb_grid preserves pk_cb_grid untouched (never silently clobbered)
         new_pk = g.pk_grid * 1.5
         g_pk = g.with_overrides(pk_grid=new_pk)
-        npt.assert_array_equal(np.asarray(g_pk.pk_cb_grid), np.asarray(new_pk))
+        npt.assert_array_equal(np.asarray(g_pk.pk_grid), np.asarray(new_pk))
+        npt.assert_array_equal(np.asarray(g_pk.pk_cb_grid), np.asarray(g.pk_cb_grid))
+
+        # 6b. On a massless grid (mnu == 0), overriding pk_grid syncs pk_cb_grid
+        g0 = CosmologyGrid.from_arrays(**_make_synthetic_grid_kwargs(massive_nu=False))
+        new_pk0 = g0.pk_grid * 1.5
+        g0_pk = g0.with_overrides(pk_grid=new_pk0)
+        npt.assert_array_equal(np.asarray(g0_pk.pk_cb_grid), np.asarray(new_pk0))
 
         # 7. Overriding both pk_grid and pk_cb_grid keeps them distinct
         new_pk_cb = g.pk_grid * 1.6
@@ -958,6 +1102,29 @@ class TestCosmologyGridMassiveNeutrinoAndOverrides:
         new_k = np.geomspace(1e-2, 100.0, g.Nk, dtype=np.float64)
         g_k = g.with_overrides(k=new_k)
         assert not np.allclose(np.asarray(g_k.w_lnk), np.asarray(g.w_lnk))
+
+        # 9. On a use_little_h=True grid, overriding H0 or c_km_s recomputes
+        #    dchi_dz and geom_factor
+        g_h = CosmologyGrid.from_arrays(
+            **_make_synthetic_grid_kwargs(use_little_h=True)
+        )
+        g_h_new_h0 = g_h.with_overrides(H0=70.0)
+        exp_dchi_h0 = (g_h.c_km_s / np.asarray(g_h.Hz)) * 0.70
+        npt.assert_allclose(np.asarray(g_h_new_h0.dchi_dz), exp_dchi_h0, rtol=1e-14)
+        npt.assert_allclose(
+            np.asarray(g_h_new_h0.geom_factor),
+            exp_dchi_h0 / (np.asarray(g_h.chi) ** 2),
+            rtol=1e-14,
+        )
+
+        g_h_new_c = g_h.with_overrides(c_km_s=3.0e5)
+        exp_dchi_c = (3.0e5 / np.asarray(g_h.Hz)) * float(g_h.h)
+        npt.assert_allclose(np.asarray(g_h_new_c.dchi_dz), exp_dchi_c, rtol=1e-14)
+        npt.assert_allclose(
+            np.asarray(g_h_new_c.geom_factor),
+            exp_dchi_c / (np.asarray(g_h.chi) ** 2),
+            rtol=1e-14,
+        )
 
     def test_with_overrides_unknown_field_and_validation_errors(
         self, synthetic_grid: CosmologyGrid
@@ -1378,3 +1545,40 @@ class TestHaloStructureJitVmapEvalShape:
             leaf = getattr(s_info, field_name)
             assert leaf.shape == (g.NMh, g.Nz)
             assert leaf.dtype == jnp.float64
+
+
+# ===========================================================================
+# 4. Legacy SatProfile <-> CAMB Cosmology 2D dlnpk_dlnk interoperability
+# ===========================================================================
+
+
+class TestSatProfileCambInterop:
+    def test_satprofile_camb_2d_dlnpk_and_no_global_warning_filter_mutation(
+        self, default_planck18_bundle
+    ):
+        cosmo, _ = default_planck18_bundle
+        assert cosmo.dlnpk_dlnk.ndim == 2
+        nk, nm, nz = cosmo.k.size, cosmo.Mh.size, cosmo.z.size
+
+        filters_before = list(warnings.filters)
+        sp_nfw = SatProfile(cosmo, profile_type="nfw")
+        assert list(warnings.filters) == filters_before
+
+        assert sp_nfw.u.shape == (nk, nm, nz)
+        assert sp_nfw.c.shape == (nm, nz)
+        assert sp_nfw.rs.shape == (nm, nz)
+        assert sp_nfw.bnu.shape == (nm, nz)
+        for arr in (sp_nfw.u, sp_nfw.c, sp_nfw.rs, sp_nfw.bnu):
+            assert np.all(np.isfinite(arr))
+        assert np.all(sp_nfw.c > 0.0)
+        assert np.all(sp_nfw.rs > 0.0)
+
+        # Mixed profile emits UserWarning without mutating global warnings.filters
+        with pytest.warns(UserWarning, match="f_exp"):
+            sp_mixed = SatProfile(
+                cosmo, theta=[0.3, 0.5, 1.0], profile_type="mixed"
+            )
+        assert list(warnings.filters) == filters_before
+        assert sp_mixed.u.shape == (nk, nm, nz)
+        assert np.all(np.isfinite(sp_mixed.u))
+
