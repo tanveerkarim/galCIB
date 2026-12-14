@@ -4,6 +4,8 @@ This ledger records every known physics discrepancy between the legacy NumPy imp
 
 Full symbolic and analytical derivations of the exponential profile Fourier transform variants, truncated NFW $\lambda_{\rm NFW}$ rescaling conventions, and overdensity like-for-like requirements are documented in [HALO_PROFILE_DERIVATIONS.tex](HALO_PROFILE_DERIVATIONS.tex).
 
+![NFW and Mixed Halo Profiles in Real and Fourier Space](figures/halo_profiles_real_and_fourier.png)
+
 ---
 
 ## 1. Halo Structure & Profiles (`galCIB.halo` vs. legacy `SatProfile` / `DopplerCIB`)
