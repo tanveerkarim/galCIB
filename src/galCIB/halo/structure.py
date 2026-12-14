@@ -1058,11 +1058,18 @@ class HaloStructure:
             shape ``(NMh, Nz)`` [dimensionless].
         b_h: Large-scale halo bias ``b(M_h, z)`` (Tinker+2010 by default, or
             user-supplied custom override), shape ``(NMh, Nz)`` [dimensionless].
+            Defined with respect to CDM+baryons (``b_cb``, paired with
+            ``grid.pk_cb_grid``) when ``use_cb=True`` (default, Castorina+2014 /
+            Costanzi+2013), or with respect to total matter (``b_mm``, paired
+            with ``grid.pk_grid``) when ``use_cb=False``.
         delta_h: Overdensity threshold (static metadata, default ``200.0``).
         delta_wrt: Bias overdensity reference ``"mean"`` or ``"crit"`` (static).
         use_mean_concentration: DK15 mean vs. median flag (static).
         halo_convention: ``"canonical"`` (default) or ``"legacy_dopplercib"``
             (static).
+        use_cb: Whether ``nu``, ``c``, and ``b_h`` were evaluated with respect
+            to CDM+baryons (``True``, default: ``b_cb`` paired with ``P_cb``)
+            or total matter (``False``: ``b_mm`` paired with ``P_mm``) (static).
     """
 
     r_delta: Array
@@ -1074,6 +1081,7 @@ class HaloStructure:
     delta_wrt: str = "mean"
     use_mean_concentration: bool = False
     halo_convention: str = "canonical"
+    use_cb: bool = True
 
     def __post_init__(self) -> None:
         dh = _validate_positive_finite("delta_h", self.delta_h)
@@ -1091,32 +1099,35 @@ class HaloStructure:
         object.__setattr__(
             self, "use_mean_concentration", bool(self.use_mean_concentration)
         )
+        object.__setattr__(self, "use_cb", bool(self.use_cb))
 
     def tree_flatten(
         self,
-    ) -> tuple[tuple[Array, ...], tuple[float, str, bool, str]]:
+    ) -> tuple[tuple[Array, ...], tuple[float, str, bool, str, bool]]:
         children = (self.r_delta, self.c, self.r_s, self.nu, self.b_h)
         aux = (
             self.delta_h,
             self.delta_wrt,
             self.use_mean_concentration,
             self.halo_convention,
+            self.use_cb,
         )
         return children, aux
 
     @classmethod
     def tree_unflatten(
         cls,
-        aux_data: tuple[float, str, bool, str],
+        aux_data: tuple[float, str, bool, str, bool],
         children: tuple[Array, ...],
     ) -> "HaloStructure":
-        delta_h, delta_wrt, use_mean, halo_convention = aux_data
+        delta_h, delta_wrt, use_mean, halo_convention, use_cb = aux_data
         return cls(
             *children,
             delta_h=delta_h,
             delta_wrt=delta_wrt,
             use_mean_concentration=use_mean,
             halo_convention=halo_convention,
+            use_cb=use_cb,
         )
 
     @classmethod
@@ -1279,4 +1290,5 @@ def compute_halo_structure(
         delta_wrt=delta_wrt,
         use_mean_concentration=bool(use_mean_concentration),
         halo_convention=halo_convention,
+        use_cb=bool(use_cb),
     )

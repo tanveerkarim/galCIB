@@ -380,11 +380,14 @@ class Cosmology:
                 f"Massive neutrinos active (sum m_nu={self.mnu:.4f} eV, "
                 f"n_massive={self.n_massive_neutrinos}): Cosmology defines "
                 f"Om0={self.Om0:.5f} and Om_z as TOTAL matter (CDM + baryons + "
-                f"massive neutrinos) and pk_grid as P_mm(k, z).{astropy_note} "
-                f"CDM+baryon quantities are stored separately in Ocb0={self.Ocb0:.5f}, "
-                f"Ocb_z, mean_cb_density0, and pk_cb_grid, and are used for HMF, "
-                f"sigma(R), peak height nu, dlnpk_dlnk, and halo bias per "
-                f"Castorina+2014 / Costanzi+2013.",
+                f"massive neutrinos) and pk_grid as total-matter P_mm(k, z) "
+                f"(for lensing/magnification).{astropy_note} "
+                f"CDM+baryon quantities are stored in Ocb0={self.Ocb0:.5f}, "
+                f"Ocb_z, mean_cb_density0, and pk_cb_grid (P_cb(k, z)): "
+                f"HMF, sigma(R), peak height nu, dlnpk_dlnk, and Tinker+2010 "
+                f"halo bias b_h are defined with respect to CDM+baryons "
+                f"(b_cb w.r.t. P_cb, per Castorina+2014 / Costanzi+2013), so "
+                f"2-halo biased clustering pairs b_h with pk_cb_grid (b_cb^2 P_cb).",
                 UserWarning,
                 stacklevel=2,
             )
