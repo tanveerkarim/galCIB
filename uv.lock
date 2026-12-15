@@ -447,21 +447,6 @@ wheels = [
 ]
 
 [[package]]
-name = "colossus"
-version = "1.3.9"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "numpy", version = "2.3.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "scipy", version = "1.15.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "scipy", version = "1.16.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "six" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/2e/6a/0f740bb873ddc83714927cca4c00bcae556d58a03c67981e358ae7c3b83c/colossus-1.3.9-py2.py3-none-any.whl", hash = "sha256:ce2d5309ef244ba734772053f53019b2c25fcad75e97a0ef7349be68e2f44667", size = 198234, upload-time = "2025-08-20T13:47:18.438Z" },
-]
-
-[[package]]
 name = "comm"
 version = "0.2.3"
 source = { registry = "https://pypi.org/simple" }
@@ -784,7 +769,6 @@ dependencies = [
     { name = "astropy", version = "6.1.7", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "astropy", version = "7.1.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "camb" },
-    { name = "colossus" },
     { name = "jax", version = "0.6.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "jax", version = "0.10.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "jax", version = "0.12.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -809,7 +793,6 @@ dev = [
 requires-dist = [
     { name = "astropy", specifier = ">=6.1.7" },
     { name = "camb", specifier = ">=1.6.4" },
-    { name = "colossus", specifier = ">=1.3.9" },
     { name = "jax", specifier = ">=0.6.2" },
     { name = "numpy", specifier = ">=2.2.6" },
     { name = "pyyaml", specifier = ">=6.0.2" },
