@@ -313,7 +313,7 @@ class TestCosmologyPresetsAndDefaults:
 
 class TestCosmologyAstropyAndOverrides:
     def test_custom_astropy_flat_lambda_cdm_massless_and_As_override(self):
-        astro = FlatLambdaCDM(H0=70.0, Om0=0.3, Ob0=0.05)
+        astro = FlatLambdaCDM(H0=70.0, Om0=0.3, Ob0=0.05, Tcmb0=2.7255)
         custom_hmf = np.full((_TINY_MH.size, _TINY_ZS.size), 1e-4, dtype=np.float64)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -402,9 +402,10 @@ class TestCosmologyAstropyAndOverrides:
         assert p_deg["mnu"] == pytest.approx(0.15)
 
         w0wa = Flatw0waCDM(H0=70.0, Om0=0.3, Ob0=0.05, w0=-0.9, wa=0.1)
-        p_w = cosmo_mod._extract_params_from_astropy(
-            w0wa, mnu_override=None, n_massive_override=None
-        )
+        with pytest.warns(UserWarning, match="Tcmb0=0"):
+            p_w = cosmo_mod._extract_params_from_astropy(
+                w0wa, mnu_override=None, n_massive_override=None
+            )
         assert p_w["w0"] == pytest.approx(-0.9)
         assert p_w["wa"] == pytest.approx(0.1)
         assert p_w["Tcmb0"] == pytest.approx(2.7255)  # fallback when Tcmb0 == 0
@@ -1581,4 +1582,72 @@ class TestSatProfileCambInterop:
         assert list(warnings.filters) == filters_before
         assert sp_mixed.u.shape == (nk, nm, nz)
         assert np.all(np.isfinite(sp_mixed.u))
+
+
+class TestClaudeRound1Regressions:
+    """Regression guards for Claude Code Round 1 findings (F1b, F2, F3, F5)."""
+
+    def test_low_k_primordial_power_law_extrapolation_and_slope_consistency(self):
+        """F2: k < CAMB kmin (~5e-5 Mpc^-1) extends as P(kmin)*(k/kmin)^ns with dlnpk_dlnk=ns."""
+        ks_low = np.geomspace(1.0e-6, 1.0, 40)
+        custom_hmf = np.full((_TINY_MH.size, _TINY_ZS.size), 1.0e-4, dtype=np.float64)
+        cos = Cosmology(
+            _TINY_ZS,
+            ks_low,
+            _TINY_MH,
+            preset="planck18_massless",
+            hmf_grid=custom_hmf,
+            camb_kmax=_FAST_KMAX,
+        )
+        # P(k) below kmin must scale strictly as k**ns (NOT clamp flat)
+        low_idx = np.where(ks_low < 4.0e-5)[0]
+        assert low_idx.size >= 4
+        ratios = cos.pk_grid[low_idx, 0] / cos.pk_grid[low_idx[0], 0]
+        expected = (ks_low[low_idx] / ks_low[low_idx[0]]) ** cos.ns
+        npt.assert_allclose(ratios, expected, rtol=1.0e-12)
+        npt.assert_allclose(
+            cos.dlnpk_dlnk[low_idx, :], cos.ns, rtol=1.0e-14, atol=1.0e-14
+        )
+        # Continuity across CAMB kmin: P(k) strictly increasing across low-k turnover
+        assert np.all(np.diff(cos.pk_grid[:10, 0]) > 0.0)
+
+    def test_grid_and_halo_validation_f3(self):
+        """F3: Ocb0 without Ocb_z, Ocb0 > Om0, NaN mean_cb_density0, and NaN b_h raise ValueError."""
+        kw_base = _make_synthetic_grid_kwargs()
+
+        kw_missing_ocbz = dict(kw_base)
+        kw_missing_ocbz["Ocb0"] = 0.309
+        with pytest.raises(ValueError, match="Ocb_z must be provided"):
+            CosmologyGrid.from_arrays(**kw_missing_ocbz)
+
+        kw_bad_ocb0 = dict(kw_base)
+        kw_bad_ocb0["Ocb0"] = float(kw_base["Om0"]) + 0.05
+        kw_bad_ocb0["Ocb_z"] = kw_base["Om_z"]
+        with pytest.raises(ValueError, match="Ocb0 must be <= Om0"):
+            CosmologyGrid.from_arrays(**kw_bad_ocb0)
+
+        kw_nan_rho = dict(kw_base)
+        kw_nan_rho["mean_cb_density0"] = np.nan
+        with pytest.raises(ValueError, match="mean_cb_density0"):
+            CosmologyGrid.from_arrays(**kw_nan_rho)
+
+        g = CosmologyGrid.from_arrays(**kw_base)
+        bad_bh = np.ones((g.NMh, g.Nz), dtype=np.float64)
+        bad_bh[0, 0] = np.nan
+        with pytest.raises(ValueError, match="finite"):
+            compute_halo_structure(g, b_h=bad_bh)
+
+    def test_unsupported_astropy_dark_energy_raises_f5(self):
+        """F5: wpwaCDM and w0wzCDM raise clear ValueError instead of silent w=-1."""
+        from astropy.cosmology import FlatwpwaCDM, w0wzCDM
+
+        for bad_cosmo in (
+            FlatwpwaCDM(H0=70.0, Om0=0.3, Ob0=0.05, wp=-0.9, wa=0.1, zp=0.3, Tcmb0=2.7255),
+            w0wzCDM(H0=70.0, Om0=0.3, Ode0=0.7, Ob0=0.05, w0=-0.9, wz=0.1, Tcmb0=2.7255),
+        ):
+            with pytest.raises(ValueError, match="Unsupported Astropy dark-energy"):
+                cosmo_mod._extract_params_from_astropy(
+                    bad_cosmo, mnu_override=None, n_massive_override=None
+                )
+
 

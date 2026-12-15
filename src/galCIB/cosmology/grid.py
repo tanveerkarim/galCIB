@@ -198,6 +198,11 @@ class CosmologyGrid:
           also explicitly passed.
         - ``Om0``, ``Ocb0``, ``Onu0``, ``mean_density0``, ``mean_cb_density0``
           are preserved verbatim unless explicitly overridden.
+        - **Not auto-recomputed:** ``hmf_grid`` and ``dlnpk_dlnk`` are
+          preserved verbatim when overriding ``pk_grid``, ``pk_cb_grid``,
+          ``k``, ``Mh``, or ``Om0``; recompute them explicitly (e.g., via
+          :func:`~galCIB.halo.tinker08_hmf`) or pass updated arrays alongside
+          the override if consistency is required.
 
         Args:
             **kwargs: Subset of :meth:`from_arrays` keyword arguments to override.
@@ -455,6 +460,12 @@ class CosmologyGrid:
         dlnpk_raw = jnp.asarray(dlnpk_dlnk, dtype=jnp.float64)
         hmf_a = jnp.asarray(hmf_grid, dtype=jnp.float64)
 
+        if Ocb0 is not None and Ocb_z is None:
+            raise ValueError(
+                "CosmologyGrid.Ocb_z must be provided when Ocb0 is explicitly "
+                "specified so z=0 and redshift-dependent CDM+baryon densities "
+                "remain consistent."
+            )
         Ocb0_a = Om0_a if Ocb0 is None else jnp.asarray(Ocb0, dtype=jnp.float64)
         Onu0_a = (
             Om0_a - Ocb0_a if Onu0 is None else jnp.asarray(Onu0, dtype=jnp.float64)
@@ -520,7 +531,8 @@ class CosmologyGrid:
                     f"CosmologyGrid.{name} expected shape {exp_shape}, got {arr.shape}."
                 )
 
-        # Validate positivity & finiteness of chi, Hz, H0, Om0, and mnu >= 0 when concrete.
+        # Validate positivity & finiteness of chi, Hz, H0, Om0, Ocb0, Onu0,
+        # mean densities, and mnu >= 0 when concrete.
         try:
             if bool(jnp.any(~jnp.isfinite(chi_a) | (chi_a <= 0.0))):
                 raise ValueError("CosmologyGrid.chi must be finite and strictly positive.")
@@ -530,6 +542,24 @@ class CosmologyGrid:
                 raise ValueError("CosmologyGrid.H0 must be finite and strictly positive.")
             if not bool(jnp.isfinite(Om0_a)) or bool(Om0_a <= 0.0):
                 raise ValueError("CosmologyGrid.Om0 must be finite and strictly positive.")
+            if not bool(jnp.isfinite(Ocb0_a)) or bool(Ocb0_a <= 0.0):
+                raise ValueError("CosmologyGrid.Ocb0 must be finite and strictly positive.")
+            if bool(Ocb0_a > Om0_a * (1.0 + 1e-12)):
+                raise ValueError("CosmologyGrid.Ocb0 must be <= Om0.")
+            if not bool(jnp.isfinite(Onu0_a)) or bool(Onu0_a < -1e-15):
+                raise ValueError("CosmologyGrid.Onu0 must be finite and >= 0.")
+            if not bool(jnp.isfinite(mean_density0_a)) or bool(mean_density0_a <= 0.0):
+                raise ValueError(
+                    "CosmologyGrid.mean_density0 must be finite and strictly positive."
+                )
+            if not bool(jnp.isfinite(mean_cb_density0_a)) or bool(mean_cb_density0_a <= 0.0):
+                raise ValueError(
+                    "CosmologyGrid.mean_cb_density0 must be finite and strictly positive."
+                )
+            if bool(jnp.any(~jnp.isfinite(Ocb_z_a) | (Ocb_z_a <= 0.0))):
+                raise ValueError("CosmologyGrid.Ocb_z must be finite and strictly positive.")
+            if bool(jnp.any(~jnp.isfinite(Onu_z_a) | (Onu_z_a < -1e-15))):
+                raise ValueError("CosmologyGrid.Onu_z must be finite and >= 0.")
             if not bool(jnp.isfinite(mnu_a)) or bool(mnu_a < 0.0):
                 raise ValueError("CosmologyGrid.mnu must be finite and >= 0.")
         except jax.errors.TracerBoolConversionError:

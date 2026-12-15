@@ -73,6 +73,30 @@ COSMOLOGY_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
+def _eval_pk_with_low_k_extrap(
+    pk_interp: Any,
+    zs: np.ndarray,
+    k_phys: np.ndarray,
+    scale: float,
+    ns: float,
+) -> np.ndarray:
+    """Evaluate ``P(k, z)`` from CAMB's ``PKInterpolator`` with primordial low-``k`` extension.
+
+    CAMB's ``get_matter_power_interpolator`` clamps flat below ``pk_interp.kmin``
+    (~``5e-5 Mpc^-1``). For any ``k < kmin`` (super-horizon scales where the
+    transfer function ``T(k) -> 1``), extend continuously as
+    ``P(k, z) = P(kmin, z) * (k / kmin)**ns`` so ``P(k)`` and ``dlnpk_dlnk``
+    remain mutually consistent across arbitrary ``k`` grids.
+    """
+    kmin_camb = float(pk_interp.kmin)
+    k_eval = np.maximum(k_phys, kmin_camb)
+    pk = np.atleast_2d(pk_interp.P(zs, k_eval)).astype(np.float64).T * scale
+    low_mask = k_phys < kmin_camb
+    if np.any(low_mask):
+        pk[low_mask, :] *= (k_phys[low_mask, None] / kmin_camb) ** ns
+    return pk
+
+
 def _extract_params_from_astropy(
     astro: Any,
     *,
@@ -90,9 +114,21 @@ def _extract_params_from_astropy(
     Odm0 = float(astro.Odm0)
     Tcmb0 = float(astro.Tcmb0.to_value(u.K))
     if Tcmb0 <= 0.0:
+        warnings.warn(
+            f"astropy_cosmo ({type(astro).__name__}) has Tcmb0={Tcmb0:g} K "
+            "(no CMB radiation); substituting Tcmb0=2.7255 K for CAMB "
+            "(adds radiation density Ogamma0 ~ 5.4e-5).",
+            UserWarning,
+            stacklevel=3,
+        )
         Tcmb0 = 2.7255
     Neff = float(astro.Neff)
     Ok0 = float(astro.Ok0)
+    if hasattr(astro, "wp") or hasattr(astro, "wz"):
+        raise ValueError(
+            f"Unsupported Astropy dark-energy cosmology {type(astro).__name__!r}: "
+            "CAMB supports LambdaCDM, wCDM, and w0waCDM parameterizations."
+        )
     w0 = float(getattr(astro, "w0", -1.0))
     wa = float(getattr(astro, "wa", 0.0))
 
@@ -384,10 +420,12 @@ class Cosmology:
                 f"(for lensing/magnification).{astropy_note} "
                 f"CDM+baryon quantities are stored in Ocb0={self.Ocb0:.5f}, "
                 f"Ocb_z, mean_cb_density0, and pk_cb_grid (P_cb(k, z)): "
-                f"HMF, sigma(R), peak height nu, dlnpk_dlnk, and Tinker+2010 "
-                f"halo bias b_h are defined with respect to CDM+baryons "
-                f"(b_cb w.r.t. P_cb, per Castorina+2014 / Costanzi+2013), so "
-                f"2-halo biased clustering pairs b_h with pk_cb_grid (b_cb^2 P_cb).",
+                f"HMF, sigma(R), peak height nu, dlnpk_dlnk, and pure-JAX "
+                f"galCIB.halo Tinker+2010 halo bias b_h are defined with "
+                f"respect to CDM+baryons (b_cb w.r.t. P_cb, per Castorina+2014 "
+                f"/ Costanzi+2013; upcoming pure-JAX galCIB.pk pairs b_cb with "
+                f"pk_cb_grid, whereas legacy NumPy SatProfile/PkBuilder still "
+                f"read total-matter pk_grid and mean_density0).",
                 UserWarning,
                 stacklevel=2,
             )
@@ -542,13 +580,12 @@ class Cosmology:
         else:
             pk_cb_interp = pk_mm_interp
 
-        pk_mm_phys = (
-            np.atleast_2d(pk_mm_interp.P(self.z, k_phys)).astype(np.float64).T * scale
+        pk_mm_phys = _eval_pk_with_low_k_extrap(
+            pk_mm_interp, self.z, k_phys, scale, self.ns
         )
         if self.mnu > 0.0:
-            pk_cb_phys = (
-                np.atleast_2d(pk_cb_interp.P(self.z, k_phys)).astype(np.float64).T
-                * scale
+            pk_cb_phys = _eval_pk_with_low_k_extrap(
+                pk_cb_interp, self.z, k_phys, scale, self.ns
             )
         else:
             pk_cb_phys = pk_mm_phys.copy()
@@ -556,9 +593,16 @@ class Cosmology:
         # Exact 2D d ln P_cb(k, z) / d ln k via CAMB RectBivariateSpline's
         # analytic dy=1 derivative w.r.t. ln(k) (independent of user Nk
         # resolution, zero BAO spline aliasing, and machine-precision h-invariant).
-        self.dlnpk_dlnk = np.atleast_2d(
-            pk_cb_interp(self.z, np.log(k_phys), dy=1, grid=True)
+        # Below CAMB's kmin (~5e-5 Mpc^-1), match the primordial P(k) ~ k^ns tail.
+        kmin_cb = float(pk_cb_interp.kmin)
+        k_eval_cb = np.maximum(k_phys, kmin_cb)
+        dlnpk = np.atleast_2d(
+            pk_cb_interp(self.z, np.log(k_eval_cb), dy=1, grid=True)
         ).astype(np.float64).T
+        low_k_mask = k_phys < kmin_cb
+        if np.any(low_k_mask):
+            dlnpk[low_k_mask, :] = self.ns
+        self.dlnpk_dlnk = dlnpk
 
         # Convert P(k, z) to requested unit convention
         if self.use_little_h:
@@ -639,11 +683,11 @@ class Cosmology:
             Onu_eval = self.Onu_z
             rho_eval = self.rho_crit
 
-        pk_mm_h = (
-            np.atleast_2d(pk_mm_interp.P(z_eval, k_hmf)).astype(np.float64).T * scale
+        pk_mm_h = _eval_pk_with_low_k_extrap(
+            pk_mm_interp, z_eval, k_hmf, scale, self.ns
         )
         pk_cb_h = (
-            np.atleast_2d(pk_cb_interp.P(z_eval, k_hmf)).astype(np.float64).T * scale
+            _eval_pk_with_low_k_extrap(pk_cb_interp, z_eval, k_hmf, scale, self.ns)
             if self.mnu > 0.0
             else pk_mm_h
         )

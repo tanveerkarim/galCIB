@@ -134,8 +134,15 @@ def test_minimal_pipeline():
 def test_minimal_pipeline_massive_neutrinos_vs_legacy():
     """Verify default Astropy Planck18 (sum m_nu = 0.06 eV) end-to-end shifts vs. legacy.
 
-    Quantifies and bounds the expected physical shifts introduced by massive
-    neutrinos (Castorina+2014 HMF + fixed sigma_8 large-scale P(k) boost):
+    Note on Phase-1 legacy pipeline scope: ``Cosmology.hmf_grid`` uses the
+    Castorina+2014 CDM+baryon prescription (``P_cb + rho_cb,0``), whereas the
+    untouched legacy NumPy ``SatProfile`` and ``PkBuilder`` exercised here
+    still read total-matter ``pk_grid`` (``P_mm``) and ``mean_density0``
+    (``rho_m,0``). Consistent pure-JAX 2-halo ``b_cb^2 * P_cb`` pairing is
+    enforced via ``HaloStructure.use_cb`` in the upcoming Milestone 4
+    ``galCIB.pk`` subpackage.
+
+    Quantifies and bounds the expected shifts under this Phase-1 pipeline:
     - Wg, Wmu within 2e-4 of massless Planck18
     - cgg boosted at large scales (ell=100 > ell=1000) by ~+0.9-1.1%
     - cgI shifted by +0.4% to +1.9% vs. legacy

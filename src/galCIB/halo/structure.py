@@ -1272,6 +1272,13 @@ def compute_halo_structure(
             raise ValueError(
                 f"Custom b_h override expected shape {exp_shape}, got {b_h_arr.shape}."
             )
+        try:
+            if bool(jnp.any(~jnp.isfinite(b_h_arr))):
+                raise ValueError(
+                    "Custom b_h override must be finite (contains NaN or Inf)."
+                )
+        except jax.errors.TracerBoolConversionError:
+            pass
     else:
         om_ref = (grid.Ocb_z if use_cb else grid.Om_z) if delta_wrt == "crit" else None
         b_h_arr = tinker10_bias(
