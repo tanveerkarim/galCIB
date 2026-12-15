@@ -312,19 +312,6 @@ def dln_tophat_window_dlnx(rk: ArrayLike) -> Array:
     return jnp.where(is_huge, 0.0, jnp.where(is_small, dw_small, dw_large))
 
 
-def _density_h_factor(grid: CosmologyGrid) -> Array | float:
-    """Conversion factor from physical ``Msun Mpc^-3`` to grid mass/length^3 units.
-
-    When ``grid.use_little_h=False``, returns ``1.0``.
-    When ``grid.use_little_h=True``, ``Mh`` is in ``Msun / h`` and radii are in
-    ``Mpc / h``, so density in ``(Msun / h) / (Mpc / h)^3 = h^2 Msun Mpc^-3``
-    has numerical value ``rho_phys / h^2``.
-    """
-    if grid.use_little_h:
-        return 1.0 / (grid.h * grid.h)
-    return 1.0
-
-
 def lagrangian_radius(grid: CosmologyGrid, *, use_cb: bool = True) -> Array:
     """Compute the comoving Lagrangian halo radius ``R_L(M_h) = (3 M_h / (4 pi rho_0))^(1/3)``.
 
@@ -333,15 +320,15 @@ def lagrangian_radius(grid: CosmologyGrid, *, use_cb: bool = True) -> Array:
             ``mean_density0``, and unit convention ``use_little_h``.
         use_cb: If ``True`` (default, Castorina+2014 / Costanzi+2013 massive-
             neutrino prescription), uses CDM+baryon mean density
-            ``grid.mean_cb_density0``. If ``False``, uses total matter density
-            ``grid.mean_density0``. Identical when ``grid.mnu == 0``.
+            ``grid.mean_cb_density0_grid``. If ``False``, uses total matter
+            density ``grid.mean_density0_grid``. Identical when
+            ``grid.mnu == 0``.
 
     Returns:
         Comoving Lagrangian radii of shape ``(NMh,)`` in ``Mpc`` (or ``Mpc / h``
         when ``grid.use_little_h=True``).
     """
-    base_rho0 = grid.mean_cb_density0 if use_cb else grid.mean_density0
-    rho0 = base_rho0 * _density_h_factor(grid)
+    rho0 = grid.matter_density0_grid(use_cb=use_cb)
     r3 = 3.0 * grid.Mh / (4.0 * math.pi * rho0)
     return jnp.cbrt(r3)
 
@@ -379,7 +366,7 @@ def r_delta(
         ValueError: If ``delta_h`` is non-finite or ``<= 0``.
     """
     dh = _validate_positive_finite("delta_h", delta_h)
-    rho_c = grid.rho_crit * _density_h_factor(grid)
+    rho_c = grid.rho_crit_grid
     r3 = 3.0 * grid.Mh[:, None] / (4.0 * math.pi * dh * rho_c[None, :])
     r_phys = jnp.cbrt(r3)
     if comoving_radius:
@@ -390,7 +377,7 @@ def r_delta(
 def _weighted_pk_integrand(grid: CosmologyGrid, *, use_cb: bool) -> Array:
     """Pre-weighted ``(1 / (2 pi^2)) * k^3 * P(k, z) * w_lnk`` of shape ``(Nz, Nk)``."""
     prefact = 0.5 / (math.pi * math.pi)
-    pk = grid.pk_cb_grid if use_cb else grid.pk_grid
+    pk = grid.matter_pk_grid(use_cb=use_cb)
     k_row = grid.k[None, :]
     # Multiply pk * k step-by-step to avoid premature k^3 overflow for extreme k.
     return prefact * (((pk.T * k_row) * k_row) * k_row) * grid.w_lnk[None, :]
@@ -801,7 +788,7 @@ def tinker08_hmf(
     r_lag = lagrangian_radius(grid, use_cb=use_cb)
     sig, dln_sig_dlnM = sigma_R_and_dln_sigma_dlnM(r_lag, grid, use_cb=use_cb)
 
-    om_ref = (grid.Ocb_z if use_cb else grid.Om_z) if delta_wrt == "crit" else None
+    om_ref = grid.matter_omega_z(use_cb=use_cb) if delta_wrt == "crit" else None
     f_sig = tinker08_multiplicity(
         sig,
         grid.z,
@@ -811,8 +798,7 @@ def tinker08_hmf(
         _warn_interp=_warn_interp,
     )
 
-    base_rho0 = grid.mean_cb_density0 if use_cb else grid.mean_density0
-    rho0 = base_rho0 * _density_h_factor(grid)
+    rho0 = grid.matter_density0_grid(use_cb=use_cb)
     neg_slope = -dln_sig_dlnM
     slope = jnp.where(
         neg_slope > 0.0,
@@ -1280,7 +1266,7 @@ def compute_halo_structure(
         except jax.errors.TracerBoolConversionError:
             pass
     else:
-        om_ref = (grid.Ocb_z if use_cb else grid.Om_z) if delta_wrt == "crit" else None
+        om_ref = grid.matter_omega_z(use_cb=use_cb) if delta_wrt == "crit" else None
         b_h_arr = tinker10_bias(
             nu,
             delta_h=dh,

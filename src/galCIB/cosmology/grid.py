@@ -9,31 +9,99 @@ In Phase 2, any differentiable cosmology backend (e.g., ``jax-cosmo``,
 :meth:`CosmologyGrid.from_arrays` inside ``jax.jit`` / ``jax.grad`` without
 modifying any downstream physics module.
 
-Massive-Neutrino Convention
----------------------------
-When ``mnu > 0`` (e.g., Astropy ``Planck18`` with ``sum m_nu = 0.06 eV``):
+Canonical Repo-Wide Unit, Coordinate & Neutrino Contract
+--------------------------------------------------------
+By default, all ``galCIB`` (future ``galhalo``) theory modules operate in:
 
-- ``Om0`` / ``Om_z`` / ``mean_density0`` / ``pk_grid`` represent **total**
-  matter (CDM + baryons + massive neutrinos), used for background expansion,
-  lensing, and magnification bias.
-- ``Ocb0`` / ``Ocb_z`` / ``mean_cb_density0`` / ``pk_cb_grid`` represent
-  **CDM + baryons** only, used for halo collapse (``R_L``, ``sigma(R)``,
-  ``nu``, Tinker+2008 HMF, Tinker+2010 halo bias, and DK15 ``dlnpk_dlnk``)
-  following the Castorina et al. (2014) / Costanzi et al. (2013) prescription.
-- When ``mnu == 0``, CDM+baryon and total-matter quantities are identical.
+1. **No little-``h`` (``use_little_h=False``):** lengths in ``cMpc``,
+   wavenumbers in ``cMpc^-1``, halo masses in ``Msun``. Opting into
+   ``use_little_h=True`` emits a ``UserWarning`` reminding users that built-in
+   defaults are in physical ``Msun`` / ``cMpc`` and all explicitly supplied
+   parameters and custom functions must match the little-``h`` basis
+   (``cMpc/h``, ``h cMpc^-1``, ``Msun/h``).
+2. **Comoving space everywhere** for ``chi``, ``dchi_dz``, ``k``, ``R_L``,
+   ``R_Delta``, ``r_s``, ``P(k, z)``, ``HMF``, ``nbar_g``, ``dj_nu``,
+   ``jbar_nu``, and ``SFRD``. Proper ``rho_crit(z)`` [``Msun pMpc^-3``] is
+   converted explicitly via :attr:`CosmologyGrid.rho_crit_grid` /
+   :attr:`CosmologyGrid.rho_crit_comoving_grid`, and physical ``h``-free
+   quantities are accessed via :attr:`CosmologyGrid.Mh_msun`,
+   :attr:`CosmologyGrid.chi_mpc`, etc.
+3. **Massive neutrinos active by default** (Astropy ``Planck18``,
+   ``sum m_nu = 0.06 eV``):
+
+   - ``Om0`` / ``Om_z`` / ``mean_density0`` / ``pk_grid`` represent **total**
+     matter (CDM + baryons + massive neutrinos), used for background expansion
+     (:attr:`Ez`), lensing, and magnification bias.
+   - ``Ocb0`` / ``Ocb_z`` / ``mean_cb_density0`` / ``pk_cb_grid`` represent
+     **CDM + baryons** only, used by default (``use_cb=True``) for halo
+     collapse (``R_L``, ``sigma(R)``, ``nu``, Tinker+2008 HMF, Tinker+2010 halo
+     bias, DK15 ``dlnpk_dlnk``) and baryonic accretion (:meth:`baryon_fraction`)
+     following the Castorina et al. (2014) / Costanzi et al. (2013) prescription.
+   - When ``mnu == 0``, CDM+baryon and total-matter quantities are identical.
 """
 
 from dataclasses import dataclass
+import math
 from typing import Any
+import warnings
 
 import jax
 import jax.numpy as jnp
 from jax import Array
+import numpy as np
 
 from ..numerics.config import enable_x64
 from ..numerics.quadrature import simpson_weights
 
 _SPEED_OF_LIGHT_KM_S = 299792.458
+
+
+def _warn_little_h_basis(*, stacklevel: int = 3) -> None:
+    """Emit standard ``UserWarning`` when opting into non-default ``use_little_h=True``."""
+    warnings.warn(
+        "use_little_h=True selected (non-default little-h comoving basis: "
+        "cMpc/h, h cMpc^-1, Msun/h). Built-in galCIB model defaults are "
+        "calibrated in the canonical h-free comoving basis "
+        "(use_little_h=False: cMpc, cMpc^-1, Msun); ensure all explicitly "
+        "passed parameters and any user-provided custom functions use "
+        "matching little-h units.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+
+
+def _check_bool_flag(value: Any, name: str) -> bool:
+    """Validate that a static selector flag is strictly a Python ``bool``."""
+    if not isinstance(value, bool):
+        raise TypeError(f"{name} must be a bool (True or False), got {value!r}.")
+    return value
+
+
+def _try_concrete_np(val: Any) -> np.ndarray | None:
+    """Return concrete ``float64`` NumPy array for ``val``, or ``None`` if JAX-traced."""
+    try:
+        return np.asarray(val, dtype=np.float64)
+    except jax.errors.TracerArrayConversionError:
+        return None
+
+
+def _check_concrete_bounds(
+    arr: np.ndarray | None,
+    *,
+    strict_gt: float | None = None,
+    ge: float | None = None,
+    message: str,
+) -> None:
+    """Validate finiteness and lower bound on a concrete NumPy array (no-op if traced)."""
+    if arr is None:
+        return
+    bad = ~np.isfinite(arr)
+    if strict_gt is not None:
+        bad = bad | (arr <= strict_gt)
+    if ge is not None:
+        bad = bad | (arr < ge)
+    if bool(np.any(bad)):
+        raise ValueError(message)
 
 
 @jax.tree_util.register_pytree_node_class
@@ -62,9 +130,12 @@ class CosmologyGrid:
         Ob_z: Baryon density parameter ``Omega_b(z)``, shape ``(Nz,)``.
         Om_z: Total matter density parameter ``Omega_m(z) = Omega_cb(z) + Omega_nu(z)``,
             shape ``(Nz,)``.
-        rho_crit: Critical density ``rho_crit(z)``, shape ``(Nz,)`` [``Msun Mpc^-3``].
-        mean_density0: Present mean total matter density ``rho_m,0``, scalar ``()``
-            [``Msun Mpc^-3``].
+        rho_crit: **Proper** critical density ``rho_crit(z)``, shape ``(Nz,)``
+            [``Msun pMpc^-3``, always ``h``-free; use :attr:`rho_crit_grid` or
+            :attr:`rho_crit_comoving_grid` for active grid units].
+        mean_density0: Present **comoving** mean total matter density
+            ``rho_m,0``, scalar ``()`` [``Msun cMpc^-3``, always ``h``-free;
+            use :attr:`mean_density0_grid` for active grid units].
         pk_grid: Linear total matter power spectrum ``P_mm(k, z)``, shape ``(Nk, Nz)``
             [``Mpc^3`` or ``(Mpc / h)^3``].
         dlnpk_dlnk: Logarithmic slope ``d ln P_cb(k, z) / d ln k``, shape ``(Nk, Nz)``
@@ -82,12 +153,14 @@ class CosmologyGrid:
         Onu0: Present massive-neutrino density parameter ``Omega_nu,0``, scalar ``()``.
         Ocb_z: CDM+baryon density parameter ``Omega_cb(z)``, shape ``(Nz,)``.
         Onu_z: Massive-neutrino density parameter ``Omega_nu(z)``, shape ``(Nz,)``.
-        mean_cb_density0: Present mean CDM+baryon density ``rho_cb,0``, scalar ``()``
-            [``Msun Mpc^-3``].
+        mean_cb_density0: Present **comoving** mean CDM+baryon density
+            ``rho_cb,0``, scalar ``()`` [``Msun cMpc^-3``, always ``h``-free;
+            use :attr:`mean_cb_density0_grid` for active grid units].
         mnu: Sum of neutrino masses ``sum m_nu``, scalar ``()`` [``eV``].
-        use_little_h: Static boolean indicating whether ``k``, ``Mh``, ``chi``,
-            ``pk_grid``, ``pk_cb_grid``, and ``hmf_grid`` carry little-``h`` factors.
-        c_km_s: Speed of light in ``km s^-1`` (static metadata).
+        use_little_h: Static boolean indicating whether ``k``, ``Mh``,
+            ``log10Mh``, ``chi``, ``dchi_dz``, ``geom_factor``, ``pk_grid``,
+            ``pk_cb_grid``, and ``hmf_grid`` carry little-``h`` factors.
+        c_km_s: Speed of light in ``km s^-1`` (static metadata, strictly positive).
     """
 
     z: Array
@@ -179,6 +252,182 @@ class CosmologyGrid:
         """Number of halo mass grid points."""
         return int(self.Mh.shape[0])
 
+    # ------------------------------------------------------------------
+    # Single-source-of-truth unit, coordinate, and neutrino accessors
+    # ------------------------------------------------------------------
+
+    @property
+    def density_h_factor(self) -> Array:
+        """Conversion factor from physical ``Msun Mpc^-3`` to grid mass/length^3 units.
+
+        Returns scalar ``float64`` ``1.0`` when ``use_little_h=False``, or
+        ``h^(-2)`` when ``use_little_h=True`` (since
+        ``(Msun / h) / (Mpc / h)^3 = h^2 Msun Mpc^-3``). Always returns a JAX
+        array matching ``self.h`` shape/dtype for uniform ``jax.vmap`` support.
+        """
+        if self.use_little_h:
+            return jnp.power(self.h, -2.0)
+        return jnp.ones_like(self.h)
+
+    @property
+    def Mh_msun(self) -> Array:
+        """Halo mass grid in ``h``-free physical ``Msun``, shape ``(NMh,)``."""
+        if self.use_little_h:
+            return self.Mh / self.h
+        return self.Mh
+
+    @property
+    def log10Mh_msun(self) -> Array:
+        """``log10(Mh / Msun)`` in ``h``-free dex, shape ``(NMh,)``."""
+        if self.use_little_h:
+            return self.log10Mh - jnp.log10(self.h)
+        return self.log10Mh
+
+    @property
+    def k_mpc_inv(self) -> Array:
+        """Comoving wavenumber grid in ``h``-free ``cMpc^-1``, shape ``(Nk,)``."""
+        if self.use_little_h:
+            return self.k * self.h
+        return self.k
+
+    @property
+    def chi_mpc(self) -> Array:
+        """Comoving radial distance ``chi(z)`` in ``h``-free ``cMpc``, shape ``(Nz,)``."""
+        if self.use_little_h:
+            return self.chi / self.h
+        return self.chi
+
+    @property
+    def dchi_dz_mpc(self) -> Array:
+        """Comoving ``d chi / d z`` in ``h``-free ``cMpc``, shape ``(Nz,)``."""
+        if self.use_little_h:
+            return self.dchi_dz / self.h
+        return self.dchi_dz
+
+    @property
+    def rho_crit_grid(self) -> Array:
+        """Proper critical density ``rho_crit(z)`` in active grid units, shape ``(Nz,)``.
+
+        Units are ``Msun pMpc^-3`` (``use_little_h=False``) or
+        ``(Msun / h) (pMpc / h)^-3`` (``use_little_h=True``).
+        """
+        return self.rho_crit * self.density_h_factor
+
+    @property
+    def rho_crit_comoving_grid(self) -> Array:
+        """Comoving critical density ``rho_crit(z) / (1 + z)^3`` in grid units, shape ``(Nz,)``.
+
+        Units are ``Msun cMpc^-3`` (``use_little_h=False``) or
+        ``(Msun / h) (cMpc / h)^-3`` (``use_little_h=True``).
+        """
+        one_plus_z = 1.0 + self.z
+        return self.rho_crit_grid / (one_plus_z * one_plus_z * one_plus_z)
+
+    @property
+    def mean_density0_grid(self) -> Array:
+        """Present comoving total-matter density ``rho_m,0`` in grid units, scalar ``()``.
+
+        Units are ``Msun cMpc^-3`` (``use_little_h=False``) or
+        ``(Msun / h) (cMpc / h)^-3`` (``use_little_h=True``).
+        """
+        return self.mean_density0 * self.density_h_factor
+
+    @property
+    def mean_cb_density0_grid(self) -> Array:
+        """Present comoving CDM+baryon density ``rho_cb,0`` in grid units, scalar ``()``.
+
+        Units are ``Msun cMpc^-3`` (``use_little_h=False``) or
+        ``(Msun / h) (cMpc / h)^-3`` (``use_little_h=True``).
+        """
+        return self.mean_cb_density0 * self.density_h_factor
+
+    @property
+    def H0_over_c_grid(self) -> Array:
+        """``H_0 / c`` in active grid inverse-length units, scalar ``()``.
+
+        Units are ``cMpc^-1`` when ``use_little_h=False``, or exact
+        ``100 / c`` [``h cMpc^-1``] when ``use_little_h=True`` (with exact zero
+        derivatives w.r.t. ``H0`` and ``h``) so lensing/magnification kernels
+        ``W_mu`` match ``W_g`` units.
+        """
+        if self.use_little_h:
+            return jnp.full_like(self.H0, 100.0 / self.c_km_s)
+        return self.H0 / self.c_km_s
+
+    @property
+    def Ez(self) -> Array:
+        """Exact dimensionless expansion rate ``E(z) = H(z) / H_0``, shape ``(Nz,)``."""
+        return self.Hz / self.H0
+
+    def matter_density0_grid(self, *, use_cb: bool = True) -> Array:
+        """Comoving background matter density ``rho_0`` in active grid units, scalar ``()``.
+
+        Units are ``Msun cMpc^-3`` (``use_little_h=False``) or
+        ``(Msun / h) (cMpc / h)^-3`` (``use_little_h=True``).
+
+        Args:
+            use_cb: If ``True`` (default, Castorina+2014), returns CDM+baryon
+                ``mean_cb_density0_grid``; if ``False``, returns total-matter
+                ``mean_density0_grid``.
+
+        Raises:
+            TypeError: If ``use_cb`` is not a Python ``bool``.
+        """
+        cb = _check_bool_flag(use_cb, "use_cb")
+        return self.mean_cb_density0_grid if cb else self.mean_density0_grid
+
+    def matter_pk_grid(self, *, use_cb: bool = True) -> Array:
+        """Linear matter power spectrum ``P(k, z)`` in active grid units, shape ``(Nk, Nz)``.
+
+        Units are ``cMpc^3`` (``use_little_h=False``) or ``(cMpc / h)^3``
+        (``use_little_h=True``).
+
+        Args:
+            use_cb: If ``True`` (default, Castorina+2014), returns CDM+baryon
+                ``pk_cb_grid``; if ``False``, returns total-matter ``pk_grid``.
+
+        Raises:
+            TypeError: If ``use_cb`` is not a Python ``bool``.
+        """
+        cb = _check_bool_flag(use_cb, "use_cb")
+        return self.pk_cb_grid if cb else self.pk_grid
+
+    def matter_omega_z(self, *, use_cb: bool = True) -> Array:
+        """Redshift-dependent matter density parameter ``Omega(z)`` [dimensionless], shape ``(Nz,)``.
+
+        Args:
+            use_cb: If ``True`` (default, Castorina+2014), returns ``Ocb_z``;
+                if ``False``, returns total-matter ``Om_z``.
+
+        Raises:
+            TypeError: If ``use_cb`` is not a Python ``bool``.
+        """
+        cb = _check_bool_flag(use_cb, "use_cb")
+        return self.Ocb_z if cb else self.Om_z
+
+    def baryon_fraction(self, *, use_cb: bool = True) -> Array:
+        """Cosmic baryon fraction ``f_b(z) = Omega_b(z) / Omega_matter(z)`` [dimensionless], shape ``(Nz,)``.
+
+        Strictly ``h``-invariant and double-``jnp.where`` guarded on both
+        numerator and denominator so non-positive or non-finite entries return
+        ``NaN`` without ``0 * inf`` VJP leakage into valid siblings or shared
+        upstream parameters.
+
+        Args:
+            use_cb: If ``True`` (default, Castorina+2014 collapsing matter),
+                returns ``Ob_z / Ocb_z``; if ``False`` (total matter including
+                free-streaming neutrinos), returns ``Ob_z / Om_z``.
+
+        Raises:
+            TypeError: If ``use_cb`` is not a Python ``bool``.
+        """
+        cb = _check_bool_flag(use_cb, "use_cb")
+        denom = self.Ocb_z if cb else self.Om_z
+        is_valid = (denom > 0.0) & jnp.isfinite(denom) & jnp.isfinite(self.Ob_z)
+        safe_ob = jnp.where(is_valid, self.Ob_z, 0.0)
+        safe_denom = jnp.where(is_valid, denom, 1.0)
+        return jnp.where(is_valid, safe_ob / safe_denom, jnp.nan)
+
     def with_overrides(self, **kwargs: Any) -> "CosmologyGrid":
         """Return a new validated :class:`CosmologyGrid` with selected fields replaced.
 
@@ -252,7 +501,22 @@ class CosmologyGrid:
                 f"Unknown CosmologyGrid override field(s): {sorted(unknown)}."
             )
 
-        eff_use_little_h = bool(kwargs.get("use_little_h", self.use_little_h))
+        if "use_little_h" in kwargs:
+            eff_use_little_h = _check_bool_flag(kwargs["use_little_h"], "use_little_h")
+        else:
+            eff_use_little_h = self.use_little_h
+
+        if eff_use_little_h != self.use_little_h:
+            required_h_fields = ("k", "Mh", "chi", "pk_grid", "pk_cb_grid", "hmf_grid")
+            missing_h = [f for f in required_h_fields if f not in kwargs]
+            if missing_h:
+                raise ValueError(
+                    f"Changing use_little_h ({self.use_little_h} -> {eff_use_little_h}) "
+                    "in with_overrides requires explicitly passing all converted "
+                    f"h-dependent grid arrays; missing {missing_h}. Construct a new "
+                    "Cosmology(..., use_little_h=...) or CosmologyGrid.from_arrays(...) "
+                    "to convert bases consistently."
+                )
         recompute_dchi = (
             "dchi_dz" not in kwargs
             and (
@@ -318,6 +582,8 @@ class CosmologyGrid:
             "c_km_s": self.c_km_s,
         }
         base.update(kwargs)
+        base["_warn_little_h"] = eff_use_little_h and not self.use_little_h
+        base["_warn_stacklevel"] = 4
         return self.from_arrays(**base)
 
     @classmethod
@@ -363,6 +629,7 @@ class CosmologyGrid:
             geom_factor=cosmo.geom_factor,
             use_little_h=bool(cosmo.use_little_h),
             c_km_s=float(cosmo.c),
+            _warn_little_h=False,
         )
 
     @classmethod
@@ -399,6 +666,8 @@ class CosmologyGrid:
         w_lnk: Any | None = None,
         use_little_h: bool = False,
         c_km_s: float = _SPEED_OF_LIGHT_KM_S,
+        _warn_little_h: bool = True,
+        _warn_stacklevel: int = 3,
     ) -> "CosmologyGrid":
         """Build a validated :class:`CosmologyGrid` directly from arrays.
 
@@ -410,9 +679,20 @@ class CosmologyGrid:
         ``(Nk, Nz)`` or legacy 1D shape ``(Nk,)`` (broadcast to ``(Nk, Nz)``).
 
         Raises:
-            ValueError: If array ranks, shapes, or positivity constraints are
-                violated.
+            TypeError: If ``use_little_h`` is not a Python ``bool``.
+            ValueError: If array ranks, shapes, ``c_km_s``, or positivity
+                constraints are violated.
+
+        Warns:
+            UserWarning: When ``use_little_h=True`` is requested directly.
         """
+        use_h_flag = _check_bool_flag(use_little_h, "use_little_h")
+        c_val = float(c_km_s)
+        if not math.isfinite(c_val) or c_val <= 0.0:
+            raise ValueError(
+                f"CosmologyGrid.c_km_s must be finite and strictly positive, got {c_km_s}."
+            )
+
         z_a = jnp.asarray(z, dtype=jnp.float64)
         k_a = jnp.asarray(k, dtype=jnp.float64)
         Mh_a = jnp.asarray(Mh, dtype=jnp.float64)
@@ -427,14 +707,23 @@ class CosmologyGrid:
                 f"z, k, Mh must each have length >= 2; got Nz={nz}, Nk={nk}, NMh={nm}."
             )
 
-        # Validate positivity and finiteness of k and Mh when concrete (skip under jax.jit/grad).
-        try:
-            if bool(jnp.any(~jnp.isfinite(k_a) | (k_a <= 0.0))):
-                raise ValueError("CosmologyGrid.k must be finite and strictly positive.")
-            if bool(jnp.any(~jnp.isfinite(Mh_a) | (Mh_a <= 0.0))):
-                raise ValueError("CosmologyGrid.Mh must be finite and strictly positive.")
-        except jax.errors.TracerBoolConversionError:
-            pass
+        # Validate positivity and finiteness of raw concrete z, k, Mh independently
+        # via NumPy so concrete closure values are still validated inside jax.jit.
+        _check_concrete_bounds(
+            _try_concrete_np(z),
+            strict_gt=-1.0,
+            message="CosmologyGrid.z must be finite and > -1.",
+        )
+        _check_concrete_bounds(
+            _try_concrete_np(k),
+            strict_gt=0.0,
+            message="CosmologyGrid.k must be finite and strictly positive.",
+        )
+        _check_concrete_bounds(
+            _try_concrete_np(Mh),
+            strict_gt=0.0,
+            message="CosmologyGrid.Mh must be finite and strictly positive.",
+        )
 
         log10Mh_a = (
             jnp.log10(Mh_a)
@@ -531,42 +820,111 @@ class CosmologyGrid:
                     f"CosmologyGrid.{name} expected shape {exp_shape}, got {arr.shape}."
                 )
 
-        # Validate positivity & finiteness of chi, Hz, H0, Om0, Ocb0, Onu0,
-        # mean densities, and mnu >= 0 when concrete.
-        try:
-            if bool(jnp.any(~jnp.isfinite(chi_a) | (chi_a <= 0.0))):
-                raise ValueError("CosmologyGrid.chi must be finite and strictly positive.")
-            if bool(jnp.any(~jnp.isfinite(Hz_a) | (Hz_a <= 0.0))):
-                raise ValueError("CosmologyGrid.Hz must be finite and strictly positive.")
-            if not bool(jnp.isfinite(H0_a)) or bool(H0_a <= 0.0):
-                raise ValueError("CosmologyGrid.H0 must be finite and strictly positive.")
-            if not bool(jnp.isfinite(Om0_a)) or bool(Om0_a <= 0.0):
-                raise ValueError("CosmologyGrid.Om0 must be finite and strictly positive.")
-            if not bool(jnp.isfinite(Ocb0_a)) or bool(Ocb0_a <= 0.0):
-                raise ValueError("CosmologyGrid.Ocb0 must be finite and strictly positive.")
-            if bool(Ocb0_a > Om0_a * (1.0 + 1e-12)):
-                raise ValueError("CosmologyGrid.Ocb0 must be <= Om0.")
-            if not bool(jnp.isfinite(Onu0_a)) or bool(Onu0_a < -1e-15):
-                raise ValueError("CosmologyGrid.Onu0 must be finite and >= 0.")
-            if not bool(jnp.isfinite(mean_density0_a)) or bool(mean_density0_a <= 0.0):
-                raise ValueError(
-                    "CosmologyGrid.mean_density0 must be finite and strictly positive."
-                )
-            if not bool(jnp.isfinite(mean_cb_density0_a)) or bool(mean_cb_density0_a <= 0.0):
-                raise ValueError(
-                    "CosmologyGrid.mean_cb_density0 must be finite and strictly positive."
-                )
-            if bool(jnp.any(~jnp.isfinite(Ocb_z_a) | (Ocb_z_a <= 0.0))):
-                raise ValueError("CosmologyGrid.Ocb_z must be finite and strictly positive.")
-            if bool(jnp.any(~jnp.isfinite(Onu_z_a) | (Onu_z_a < -1e-15))):
+        # Validate positivity & finiteness independently on raw concrete inputs
+        # (via NumPy) so one traced field never skips concrete validation of
+        # remaining fields, even inside jax.jit.
+        _check_concrete_bounds(
+            _try_concrete_np(chi),
+            strict_gt=0.0,
+            message="CosmologyGrid.chi must be finite and strictly positive.",
+        )
+        _check_concrete_bounds(
+            _try_concrete_np(Hz),
+            strict_gt=0.0,
+            message="CosmologyGrid.Hz must be finite and strictly positive.",
+        )
+        _check_concrete_bounds(
+            _try_concrete_np(H0),
+            strict_gt=0.0,
+            message="CosmologyGrid.H0 must be finite and strictly positive.",
+        )
+        om0_np = _try_concrete_np(Om0)
+        _check_concrete_bounds(
+            om0_np,
+            strict_gt=0.0,
+            message="CosmologyGrid.Om0 must be finite and strictly positive.",
+        )
+        ocb0_np = om0_np if Ocb0 is None else _try_concrete_np(Ocb0)
+        _check_concrete_bounds(
+            ocb0_np,
+            strict_gt=0.0,
+            message="CosmologyGrid.Ocb0 must be finite and strictly positive.",
+        )
+        if om0_np is not None and ocb0_np is not None and bool(ocb0_np > om0_np * (1.0 + 1e-12)):
+            raise ValueError("CosmologyGrid.Ocb0 must be <= Om0.")
+        onu0_np = (
+            (om0_np - ocb0_np if (om0_np is not None and ocb0_np is not None) else None)
+            if Onu0 is None
+            else _try_concrete_np(Onu0)
+        )
+        if onu0_np is not None:
+            onu0_tol = -1e-12 * float(om0_np) if om0_np is not None else -1e-15
+            _check_concrete_bounds(
+                onu0_np,
+                ge=onu0_tol,
+                message="CosmologyGrid.Onu0 must be finite and >= 0.",
+            )
+        rho0_np = _try_concrete_np(mean_density0)
+        _check_concrete_bounds(
+            rho0_np,
+            strict_gt=0.0,
+            message="CosmologyGrid.mean_density0 must be finite and strictly positive.",
+        )
+        if mean_cb_density0 is None:
+            if Ocb0 is None:
+                rhocb0_np = rho0_np
+            elif rho0_np is not None and ocb0_np is not None and om0_np is not None:
+                rhocb0_np = rho0_np * (ocb0_np / om0_np)
+            else:
+                rhocb0_np = None
+        else:
+            rhocb0_np = _try_concrete_np(mean_cb_density0)
+        _check_concrete_bounds(
+            rhocb0_np,
+            strict_gt=0.0,
+            message="CosmologyGrid.mean_cb_density0 must be finite and strictly positive.",
+        )
+        _check_concrete_bounds(
+            _try_concrete_np(Ob_z),
+            ge=0.0,
+            message="CosmologyGrid.Ob_z must be finite and >= 0.",
+        )
+        omz_np = _try_concrete_np(Om_z)
+        _check_concrete_bounds(
+            omz_np,
+            strict_gt=0.0,
+            message="CosmologyGrid.Om_z must be finite and strictly positive.",
+        )
+        _check_concrete_bounds(
+            _try_concrete_np(rho_crit),
+            strict_gt=0.0,
+            message="CosmologyGrid.rho_crit must be finite and strictly positive.",
+        )
+        ocbz_np = omz_np if Ocb_z is None else _try_concrete_np(Ocb_z)
+        _check_concrete_bounds(
+            ocbz_np,
+            strict_gt=0.0,
+            message="CosmologyGrid.Ocb_z must be finite and strictly positive.",
+        )
+        if omz_np is not None and ocbz_np is not None and bool(np.any(ocbz_np > omz_np * (1.0 + 1e-12))):
+            raise ValueError("CosmologyGrid.Ocb_z must be <= Om_z.")
+        onuz_np = (
+            (omz_np - ocbz_np if (omz_np is not None and ocbz_np is not None) else None)
+            if Onu_z is None
+            else _try_concrete_np(Onu_z)
+        )
+        if onuz_np is not None:
+            onuz_tol = -1e-12 * omz_np if omz_np is not None else -1e-15
+            if bool(np.any(~np.isfinite(onuz_np) | (onuz_np < onuz_tol))):
                 raise ValueError("CosmologyGrid.Onu_z must be finite and >= 0.")
-            if not bool(jnp.isfinite(mnu_a)) or bool(mnu_a < 0.0):
-                raise ValueError("CosmologyGrid.mnu must be finite and >= 0.")
-        except jax.errors.TracerBoolConversionError:
-            pass
+        _check_concrete_bounds(
+            _try_concrete_np(mnu),
+            ge=0.0,
+            message="CosmologyGrid.mnu must be finite and >= 0.",
+        )
 
         if dchi_dz is None:
-            dchi_dz_a = (c_km_s / Hz_a) * (h_a if use_little_h else 1.0)
+            dchi_dz_a = (c_val / Hz_a) * (h_a if use_h_flag else 1.0)
         else:
             dchi_dz_a = jnp.asarray(dchi_dz, dtype=jnp.float64)
             if dchi_dz_a.shape != (nz,):
@@ -603,6 +961,9 @@ class CosmologyGrid:
                 f"w_z={w_z_a.shape}, w_lnk={w_k.shape}."
             )
 
+        if use_h_flag and _warn_little_h:
+            _warn_little_h_basis(stacklevel=_warn_stacklevel)
+
         return cls(
             z=z_a,
             k=k_a,
@@ -633,6 +994,6 @@ class CosmologyGrid:
             Onu_z=Onu_z_a,
             mean_cb_density0=mean_cb_density0_a,
             mnu=mnu_a,
-            use_little_h=bool(use_little_h),
-            c_km_s=float(c_km_s),
+            use_little_h=use_h_flag,
+            c_km_s=c_val,
         )
