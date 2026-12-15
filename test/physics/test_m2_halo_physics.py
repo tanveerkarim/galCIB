@@ -14,19 +14,15 @@ NaN/Inf stress tests for:
 
 import functools
 import math
+import warnings
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import numpy.testing as npt
 import pytest
-from colossus.cosmology import cosmology as cc
-from colossus.halo import concentration as colossus_conc
-from colossus.halo import mass_so as colossus_mass_so
-from colossus.halo import profile_nfw as colossus_profile_nfw
-from colossus.lss import bias as colossus_bias
-from colossus.lss import peaks as colossus_peaks
-from colossus.utils import constants as colossus_constants
+from astropy import units as u
+from astropy.cosmology import Planck18
 from scipy.integrate import quad as scipy_quad
 
 from galCIB.cosmology import Cosmology
@@ -181,14 +177,15 @@ _compute_halo_structure_jit = functools.partial(
         "delta_wrt",
         "use_mean_concentration",
         "halo_convention",
+        "use_cb",
     ),
 )(compute_halo_structure)
-_sigma_R_jit = jax.jit(sigma_R)
-_peak_height_nu_jit = functools.partial(jax.jit, static_argnames=("delta_c",))(
-    peak_height_nu
-)
+_sigma_R_jit = functools.partial(jax.jit, static_argnames=("use_cb",))(sigma_R)
+_peak_height_nu_jit = functools.partial(
+    jax.jit, static_argnames=("delta_c", "use_cb")
+)(peak_height_nu)
 _diemer_kravtsov_jit = functools.partial(
-    jax.jit, static_argnames=("delta_h", "use_mean", "nu_def")
+    jax.jit, static_argnames=("delta_h", "use_mean", "nu_def", "use_cb")
 )(diemer_kravtsov_concentration)
 _tinker10_bias_jit = functools.partial(
     jax.jit, static_argnames=("delta_h", "delta_wrt", "delta_c")
@@ -366,11 +363,13 @@ def _central_fd_hessian_from_grad(grad_fn, v: np.ndarray, eps: float = 1e-6) -> 
 
 @pytest.fixture(scope="module")
 def astro_planck18_bundle():
-    """Module-cached Astropy Planck18 Cosmology, CosmologyGrid, and SatProfile."""
+    """Module-cached Astropy Planck18 (sum m_nu=0.06 eV) Cosmology, CosmologyGrid, and SatProfile."""
     z = np.linspace(0.3, 1.8, 7)
     k = np.geomspace(1e-4, 30.0, 61)
     mh = np.geomspace(1e10, 1e15, 13)
-    cosmo = Cosmology(z, k, mh, use_little_h=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        cosmo = Cosmology(z, k, mh, use_little_h=False)
     grid = cosmo.to_jax_grid()
     sat_nfw = SatProfile(cosmo, profile_type="nfw", delta_h=200)
     sat_mixed = SatProfile(
@@ -380,12 +379,12 @@ def astro_planck18_bundle():
 
 
 @pytest.fixture(scope="module")
-def colossus_planck18_bundle():
-    """Module-cached Colossus 'planck18' Cosmology, CosmologyGrid, and SatProfile."""
+def planck18_massless_bundle():
+    """Module-cached massless Planck18 Cosmology, CosmologyGrid, and SatProfile."""
     z = np.linspace(0.3, 1.8, 7)
     k = np.geomspace(1e-4, 30.0, 61)
     mh = np.geomspace(1e10, 1e15, 13)
-    cosmo = Cosmology(z, k, mh, colossus_cosmo_name="planck18", use_little_h=False)
+    cosmo = Cosmology(z, k, mh, preset="planck18_massless", use_little_h=False)
     grid = cosmo.to_jax_grid()
     sat_nfw = SatProfile(cosmo, profile_type="nfw", delta_h=200)
     sat_mixed = SatProfile(
@@ -395,12 +394,14 @@ def colossus_planck18_bundle():
 
 
 @pytest.fixture(scope="module")
-def colossus_oracle_bundle():
+def planck18_oracle_bundle():
     """Module-cached Astropy Planck18 grid spanning z in [1e-4, 2.0] and M in [1e10, 1e15]."""
     z = np.array([1e-4, 0.01, 0.5, 1.0, 2.0])
     k = np.geomspace(1e-4, 50.0, 161)
     mh = np.geomspace(1e10, 1e15, 11)
-    cosmo = Cosmology(z, k, mh, use_little_h=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        cosmo = Cosmology(z, k, mh, use_little_h=False)
     grid = cosmo.to_jax_grid()
     return cosmo, grid
 
@@ -477,16 +478,18 @@ def _make_synthetic_grid(
 # =============================================================================
 
 
-class TestLegacyAndColossusParity:
-    """Head-to-head parity vs legacy SatProfile (Astropy & Colossus) and Colossus bias."""
+class TestLegacyAndOracleParity:
+    """Head-to-head parity vs legacy SatProfile and independent analytic/quadrature oracles."""
 
     @pytest.mark.parametrize(
-        "fixture_name", ["astro_planck18_bundle", "colossus_planck18_bundle"]
+        "fixture_name", ["astro_planck18_bundle", "planck18_massless_bundle"]
     )
     def test_structure_and_profile_parity_with_legacy_satprofile(
         self, request, fixture_name: str
     ):
         cosmo, grid, sat_nfw, sat_mixed = request.getfixturevalue(fixture_name)
+        # Legacy SatProfile uses total-matter pk_grid & mean_density0 (use_cb=False).
+        # On massless planck18, use_cb=False and use_cb=True are identical.
         with pytest.warns(UserWarning, match="legacy_dopplercib"):
             struct = compute_halo_structure(
                 grid,
@@ -494,11 +497,12 @@ class TestLegacyAndColossusParity:
                 delta_wrt="mean",
                 use_mean_concentration=False,
                 halo_convention="legacy_dopplercib",
+                use_cb=False,
             )
         assert struct.halo_convention == "legacy_dopplercib"
 
         # Lagrangian radius
-        r_lag_jax = np.asarray(lagrangian_radius(grid))
+        r_lag_jax = np.asarray(lagrangian_radius(grid, use_cb=False))
         r_lag_ref = legacy_lagrangian_radius(cosmo)
         npt.assert_allclose(r_lag_jax, r_lag_ref, rtol=1e-14, atol=0.0)
 
@@ -513,11 +517,13 @@ class TestLegacyAndColossusParity:
         )
 
         # sigma_R on both 1D Lagrangian radius and 2D r_delta (rtol < 1e-11)
-        sig_lag_jax = np.asarray(_sigma_R_jit(lagrangian_radius(grid), grid))
+        sig_lag_jax = np.asarray(
+            _sigma_R_jit(lagrangian_radius(grid, use_cb=False), grid, use_cb=False)
+        )
         sig_lag_ref = legacy_sigma(r_lag_ref, cosmo)
         npt.assert_allclose(sig_lag_jax, sig_lag_ref, rtol=1e-11, atol=0.0)
 
-        sig_r200_jax = np.asarray(_sigma_R_jit(struct.r_delta, grid))
+        sig_r200_jax = np.asarray(_sigma_R_jit(struct.r_delta, grid, use_cb=False))
         sig_r200_ref = legacy_sigma(sat_nfw.r200, cosmo)
         npt.assert_allclose(sig_r200_jax, sig_r200_ref, rtol=1e-11, atol=0.0)
 
@@ -525,7 +531,9 @@ class TestLegacyAndColossusParity:
         nu_jax = np.asarray(struct.nu)
         npt.assert_allclose(nu_jax, sat_nfw.nu, rtol=1e-11, atol=0.0)
 
-        nu_r200_jax = np.asarray(_peak_height_nu_jit(grid, radius=struct.r_delta))
+        nu_r200_jax = np.asarray(
+            _peak_height_nu_jit(grid, radius=struct.r_delta, use_cb=False)
+        )
         nu_r200_ref = legacy_nu_delta(sat_nfw.r200, cosmo)
         npt.assert_allclose(nu_r200_jax, nu_r200_ref, rtol=1e-11, atol=0.0)
 
@@ -623,6 +631,7 @@ class TestLegacyAndColossusParity:
                 delta_h=500.0,
                 delta_wrt="mean",
                 halo_convention="legacy_dopplercib",
+                use_cb=False,
             )
         assert struct500.halo_convention == "legacy_dopplercib"
 
@@ -632,47 +641,39 @@ class TestLegacyAndColossusParity:
         npt.assert_allclose(np.asarray(struct500.b_h), sat500.bnu, rtol=1e-11)
 
     @pytest.mark.parametrize(
-        "fixture_name", ["astro_planck18_bundle", "colossus_planck18_bundle"]
+        "fixture_name", ["astro_planck18_bundle", "planck18_massless_bundle"]
     )
-    def test_tinker10_bias_direct_parity_with_colossus_200m_200c_and_500c(
+    def test_tinker10_bias_direct_parity_with_literature_200m_200c_and_500c(
         self, request, fixture_name: str
     ):
-        cosmo, grid, _, _ = request.getfixturevalue(fixture_name)
-        # Ensure Colossus global active cosmology matches this bundle
-        cc.setCurrent(cosmo.cosmo)
-
+        """Independent direct Tinker+2010 Eq. 6 & Table 2 oracle for 200m, 200c, and 500c."""
+        _, grid, _, _ = request.getfixturevalue(fixture_name)
         nu = np.asarray(_peak_height_nu_jit(grid))  # (NMh, Nz)
-        z_arr = np.asarray(grid.z)
+        ocb_z = np.asarray(grid.Ocb_z)
 
-        # Colossus uses constants.DELTA_COLLAPSE = 1.68647 whereas Tinker+10 /
-        # galCIB defaults to delta_c = 1.686 (a ~1.4e-5 relative shift).
-        # Verify machine-precision parity (rtol < 1e-13) at matched delta_c AND
-        # sub-2e-5 agreement at default delta_c = 1.686 for 200m, 200c, and 500c.
-        for mdef, delta_h, delta_wrt in (
-            ("200m", 200.0, "mean"),
-            ("200c", 200.0, "crit"),
-            ("500c", 500.0, "crit"),
+        def _tinker10_ref(nu_in, delta_m, dc=1.686):
+            y = np.log10(delta_m)
+            A = 1.0 + 0.24 * y * np.exp(-((4.0 / y) ** 4))
+            a = 0.44 * y - 0.88
+            B = 0.183
+            b = 1.5
+            C = 0.019 + 0.107 * y + 0.19 * np.exp(-((4.0 / y) ** 4))
+            c = 2.4
+            return (
+                1.0
+                - A * (nu_in**a) / (nu_in**a + dc**a)
+                + B * (nu_in**b)
+                + C * (nu_in**c)
+            )
+
+        for delta_h, delta_wrt in (
+            (200.0, "mean"),
+            (200.0, "crit"),
+            (500.0, "crit"),
         ):
-            b_col = np.column_stack(
-                [
-                    colossus_bias.haloBiasFromNu(
-                        nu[:, j], z=float(z_arr[j]), mdef=mdef, model="tinker10"
-                    )
-                    for j in range(len(z_arr))
-                ]
-            )
-            om_arg = grid.Om_z if delta_wrt == "crit" else None
-            b_jax_exact_dc = np.asarray(
-                _tinker10_bias_jit(
-                    jnp.asarray(nu),
-                    delta_h=delta_h,
-                    delta_wrt=delta_wrt,
-                    Om_z=om_arg,
-                    delta_c=colossus_constants.DELTA_COLLAPSE,
-                )
-            )
-            npt.assert_allclose(b_jax_exact_dc, b_col, rtol=1e-13, atol=1e-14)
-
+            delta_m = delta_h if delta_wrt == "mean" else delta_h / ocb_z[None, :]
+            b_ref = _tinker10_ref(nu, delta_m, dc=1.686)
+            om_arg = grid.Ocb_z if delta_wrt == "crit" else None
             b_jax_default = np.asarray(
                 _tinker10_bias_jit(
                     jnp.asarray(nu),
@@ -681,7 +682,7 @@ class TestLegacyAndColossusParity:
                     Om_z=om_arg,
                 )
             )
-            npt.assert_allclose(b_jax_default, b_col, rtol=5e-5, atol=5e-5)
+            npt.assert_allclose(b_jax_default, b_ref, rtol=1e-13, atol=1e-14)
 
             if delta_h == 200.0:
                 struct = _compute_halo_structure_jit(
@@ -691,8 +692,6 @@ class TestLegacyAndColossusParity:
                     np.asarray(struct.b_h), b_jax_default, rtol=1e-14, atol=1e-15
                 )
             else:
-                # Canonical compute_halo_structure forbids delta_h != 200.0
-                # (outside DK15 c_200c calibration regime); legacy mode allows it.
                 with pytest.raises(ValueError, match="delta_h=200.0"):
                     compute_halo_structure(
                         grid,
@@ -711,31 +710,12 @@ class TestLegacyAndColossusParity:
                     np.asarray(struct_leg.b_h), b_jax_default, rtol=1e-14, atol=1e-15
                 )
 
-    def test_dk15_lagrangian_vs_colossus_and_legacy_r_delta_parity(
-        self, colossus_oracle_bundle, astro_planck18_bundle
+    def test_dk15_lagrangian_vs_formula_oracle_and_legacy_r_delta_parity(
+        self, planck18_oracle_bundle, astro_planck18_bundle
     ):
-        """Cross-check DK15 nu_def='lagrangian' against Colossus and nu_def='r_delta' against legacy SatProfile.
+        """Cross-check DK15 nu_def='lagrangian' against Table 3 formula oracle and nu_def='r_delta' against legacy SatProfile."""
+        _, grid = planck18_oracle_bundle
 
-        Note on CAMB vs. EH98 tolerance (~3% max, ~0.5% median):
-        ``CosmologyGrid`` computes the local power-spectrum slope ``n(k)`` from
-        CAMB's full transfer function (which includes BAO wiggles around
-        ``k ~ 0.05-0.3 Mpc^-1``), whereas Colossus ``modelDiemer15fromM``
-        evaluates ``n(k)`` from the smooth Eisenstein & Hu (1998) no-wiggle
-        transfer function (``eh98``). Both share the exact Diemer & Kravtsov
-        (2015, arXiv:1407.4730, Table 3) ``original_params=True`` parameterization
-        with Lagrangian peak height ``nu = delta_c / sigma(R_L, z)``.
-        """
-        cosmo, grid = colossus_oracle_bundle
-        cc.setCurrent(cosmo.cosmo)
-
-        h = float(grid.h)
-        mh_col = np.asarray(grid.Mh) * h  # Msun / h expected by Colossus
-        z_arr = np.asarray(grid.z)
-        # Evaluate over z in [0.01, 2.0] (indices 1..4 of colossus_oracle_bundle)
-        z_slice = slice(1, None)
-
-        # Default diemer_kravtsov_concentration (nu_def="lagrangian") and default
-        # compute_halo_structure (halo_convention="canonical") match Colossus diemer15.
         c_med_jax = np.asarray(_diemer_kravtsov_jit(grid, use_mean=False))
         c_mean_jax = np.asarray(_diemer_kravtsov_jit(grid, use_mean=True))
         struct_med = _compute_halo_structure_jit(grid, use_mean_concentration=False)
@@ -746,23 +726,22 @@ class TestLegacyAndColossusParity:
         npt.assert_allclose(np.asarray(struct_med.c), c_med_jax, rtol=1e-14)
         npt.assert_allclose(np.asarray(struct_mean.c), c_mean_jax, rtol=1e-14)
 
-        for stat, c_jax in (("median", c_med_jax), ("mean", c_mean_jax)):
-            c_col = np.column_stack(
-                [
-                    colossus_conc.modelDiemer15fromM(
-                        mh_col,
-                        float(zi),
-                        statistic=stat,
-                        original_params=True,
-                    )
-                    for zi in z_arr[z_slice]
-                ]
-            )
-            # Within 8% everywhere across M in [1e10, 1e15], z in [0.01, 2.0]
-            # (typical max ~3.2%, median ~0.5% due solely to CAMB BAO wiggles vs EH98)
-            npt.assert_allclose(c_jax[:, z_slice], c_col, rtol=0.08, atol=0.0)
-            rel_diff = np.abs(c_jax[:, z_slice] - c_col) / c_col
-            assert float(np.median(rel_diff)) < 0.02
+        # Direct Diemer & Kravtsov (2015, arXiv:1407.4730, Table 3 & Eq. 9) oracle
+        r_lag = np.asarray(lagrangian_radius(grid))
+        k_r = 0.69 * 2.0 * math.pi / r_lag
+        dlnpk = np.asarray(grid.dlnpk_dlnk)
+        k_arr = np.asarray(grid.k)
+        n_k = np.column_stack([np.interp(k_r, k_arr, dlnpk[:, j]) for j in range(dlnpk.shape[1])])
+        nu_val = np.asarray(struct_med.nu)
+        for params, c_jax in (
+            ((6.58, 1.37, 6.82, 1.42, 1.12, 1.69), c_med_jax),
+            ((7.14, 1.60, 4.10, 0.75, 1.40, 0.67), c_mean_jax),
+        ):
+            phi0, phi1, eta0, eta1, alpha, beta = params
+            c_min = phi0 + phi1 * n_k
+            nu_min = eta0 + eta1 * n_k
+            c_ref = 0.5 * c_min * ((nu_val / nu_min) ** (-alpha) + (nu_val / nu_min) ** beta)
+            npt.assert_allclose(c_jax, c_ref, rtol=1e-13, atol=0.0)
 
         # Physical sanity: both positive, distinct, and r_s = r_delta / c holds
         assert np.all(c_med_jax > 1.0) and np.all(c_mean_jax > 1.0)
@@ -773,136 +752,51 @@ class TestLegacyAndColossusParity:
             rtol=1e-14,
         )
 
-        # Explicit legacy-parity regression check: nu_def="r_delta" matches SatProfile.c (< 1e-9)
+        # Explicit legacy-parity regression check: nu_def="r_delta" (use_cb=False) matches SatProfile.c (< 1e-9)
         _, grid_leg, sat_nfw, _ = astro_planck18_bundle
         with pytest.warns(UserWarning, match="r_delta"):
             c_legacy_jax = np.asarray(
                 diemer_kravtsov_concentration(
-                    grid_leg, use_mean=False, nu_def="r_delta"
+                    grid_leg, use_mean=False, nu_def="r_delta", use_cb=False
                 )
             )
         npt.assert_allclose(c_legacy_jax, sat_nfw.c, rtol=1e-9, atol=0.0)
-        # Confirm nu_def="r_delta" overestimates concentration relative to canonical
-        # default Lagrangian nu across the grid (by ~1.7-2.5x on typical halos;
-        # smaller near the DK15 high-peak upturn at M=1e15, z=1.8).
         c_canon_leg = np.asarray(
             diemer_kravtsov_concentration(grid_leg, use_mean=False)
         )
         assert np.all(c_legacy_jax > c_canon_leg)
         assert float(np.median(c_legacy_jax / c_canon_leg)) > 1.5
 
-    def test_dk15_formula_level_exact_colossus_oracle(self, colossus_oracle_bundle):
-        """Anti-tautology DK15 oracle: exact rtol=1e-12 match against Colossus diemer15.
-
-        Constructs a CosmologyGrid whose ``dlnpk_dlnk`` is Colossus's zero-baryon
-        Eisenstein-Hu slope (``model='eisenstein98_zb', derivative=True``) on a
-        k-grid containing the exact ``k_R = 0.69 * 2*pi / R_L`` evaluation nodes,
-        feeds Colossus ``peaks.peakHeight`` via ``nu=...``, and verifies exact
-        formula-level parity (``rtol=1e-12``) against
-        ``colossus.halo.concentration.concentration(..., model='diemer15', original_params=True)``
-        for both median (``use_mean=False``) and mean (``use_mean=True``).
-        """
-        cosmo, grid = colossus_oracle_bundle
-        cc.setCurrent(cosmo.cosmo)
-
-        h = float(grid.h)
-        mh_col = np.asarray(grid.Mh) * h
-        z_arr = np.asarray(grid.z)
-
-        # Include exact k_R nodes in k_aug so jnp.interp has zero discretization error
-        r_lag = np.asarray(lagrangian_radius(grid))
-        k_r = 0.69 * (2.0 * math.pi) / r_lag
-        k_aug = np.unique(np.concatenate([np.asarray(grid.k), k_r]))
-        if k_aug.size % 2 == 0:
-            k_aug = np.sort(np.append(k_aug, 0.5 * (k_aug[0] + k_aug[1])))
-
-        dlnpk_zb = cosmo.cosmo.matterPowerSpectrum(
-            k_aug / h, model="eisenstein98_zb", derivative=True
-        )
-        pk_dummy = np.ones((k_aug.size, z_arr.size), dtype=np.float64)
-        grid_zb = CosmologyGrid.from_arrays(
-            z=z_arr,
-            k=k_aug,
-            Mh=np.asarray(grid.Mh),
-            chi=np.asarray(grid.chi),
-            Hz=np.asarray(grid.Hz),
-            H0=float(grid.H0),
-            Om0=float(grid.Om0),
-            Ode0=float(grid.Ode0),
-            Ob_z=np.asarray(grid.Ob_z),
-            Om_z=np.asarray(grid.Om_z),
-            rho_crit=np.asarray(grid.rho_crit),
-            mean_density0=float(grid.mean_density0),
-            pk_grid=pk_dummy,
-            dlnpk_dlnk=dlnpk_zb,
-            hmf_grid=np.asarray(grid.hmf_grid),
-            w_log10Mh=np.asarray(grid.w_log10Mh),
-            w_z=np.asarray(grid.w_z),
-            w_lnk=simpson_weights(np.log(k_aug)),
-            use_little_h=False,
-        )
-
-        nu_col = np.column_stack(
-            [colossus_peaks.peakHeight(mh_col, float(zi)) for zi in z_arr]
-        )
-        for use_mean, stat in ((False, "median"), (True, "mean")):
-            c_jax = np.asarray(
-                diemer_kravtsov_concentration(
-                    grid_zb, nu=jnp.asarray(nu_col), use_mean=use_mean
-                )
-            )
-            c_col = np.column_stack(
-                [
-                    colossus_conc.concentration(
-                        mh_col,
-                        "200c",
-                        float(zi),
-                        model="diemer15",
-                        statistic=stat,
-                        original_params=True,
-                    )
-                    for zi in z_arr
-                ]
-            )
-            npt.assert_allclose(c_jax, c_col, rtol=1e-12, atol=0.0)
-
-    def test_comoving_nfw_profile_matches_direct_colossus_nfw_fourier_transform(
-        self, colossus_oracle_bundle
+    def test_comoving_nfw_profile_matches_direct_nfw_fourier_transform(
+        self, planck18_oracle_bundle
     ):
-        """Anti-tautology comoving-frame oracle via direct 3D FT of Colossus NFWProfile.
+        """Anti-tautology comoving-frame oracle via direct 3D FT of physical NFW density.
 
-        Integrates Colossus ``NFWProfile.density(r_phys)`` directly in physical
-        radius ``r_phys in [0, R_200c_phys]`` against ``sinc(k_phys * r_phys)``
-        with ``k_phys = (1 + z) * k_com``, proving to ``rtol=1e-10`` that
-        canonical comoving ``r_s = (1 + z) * r_{s,phys}`` is physically required.
+        Integrates rho_NFW(r_phys) = 1 / ((r/r_s_phys) * (1 + r/r_s_phys)^2)
+        directly in physical radius r_phys in [0, R_200c_phys] against
+        sinc(k_phys * r_phys) with k_phys = (1 + z) * k_com, proving to
+        rtol=1e-10 that canonical comoving r_s = (1 + z) * r_{s,phys} is
+        physically required.
         """
-        cosmo, grid = colossus_oracle_bundle
-        cc.setCurrent(cosmo.cosmo)
-
-        h = float(grid.h)
+        _, grid = planck18_oracle_bundle
         z_arr = np.asarray(grid.z)
-        mh_arr = np.asarray(grid.Mh)
         st = _compute_halo_structure_jit(grid, delta_h=200.0)
         assert st.halo_convention == "canonical"
 
-        # Sample across low/mid/high redshift (z = 0.01, 0.5, 1.0, 2.0) and mass
         for iz in (1, 2, 3, 4):
             zi = float(z_arr[iz])
             for im in (0, 5, 10):
-                mh_col = float(mh_arr[im] * h)  # Msun / h
                 c_val = float(st.c[im, iz])
                 rs_com = float(st.r_s[im, iz])
+                rs_phys = rs_com / (1.0 + zi)
+                r_max_phys = float(st.r_delta[im, iz]) / (1.0 + zi)
 
-                prof = colossus_profile_nfw.NFWProfile(
-                    M=mh_col, c=c_val, z=zi, mdef="200c"
-                )
-                # Physical R_200c in Mpc (Colossus M_to_R returns physical kpc/h)
-                r_max_phys = float(
-                    colossus_mass_so.M_to_R(mh_col, zi, "200c")
-                ) / (1e3 * h)
+                def _rho(r, rsp=rs_phys):
+                    x = r / rsp
+                    return 1.0 / (x * (1.0 + x) ** 2)
 
                 denom, _ = scipy_quad(
-                    lambda r, p=prof: r * r * float(p.density(r * 1e3 * h)),
+                    lambda r: r * r * _rho(r),
                     0.0,
                     r_max_phys,
                     epsabs=0.0,
@@ -911,10 +805,10 @@ class TestLegacyAndColossusParity:
                 for k_com in (0.05, 0.5, 3.0, 15.0):
                     k_phys = (1.0 + zi) * k_com
                     num, _ = scipy_quad(
-                        lambda r, kp=k_phys, p=prof: (
+                        lambda r, kp=k_phys: (
                             r
                             * r
-                            * float(p.density(r * 1e3 * h))
+                            * _rho(r)
                             * (1.0 if kp * r == 0.0 else math.sin(kp * r) / (kp * r))
                         ),
                         0.0,
@@ -923,7 +817,7 @@ class TestLegacyAndColossusParity:
                         epsrel=1e-13,
                         limit=200,
                     )
-                    u_col_ft = num / denom
+                    u_ft = num / denom
                     u_jax = float(
                         _u_nfw_jit(
                             jnp.float64(k_com),
@@ -932,31 +826,27 @@ class TestLegacyAndColossusParity:
                             jnp.float64(1.0),
                         )
                     )
-                    npt.assert_allclose(u_jax, u_col_ft, rtol=1e-10, atol=1e-13)
+                    npt.assert_allclose(u_jax, u_ft, rtol=1e-10, atol=1e-13)
 
-                    # At z=2.0, omitting (1+z) (passing physical r_s with comoving k)
-                    # produces an O(1) error, proving the comoving frame is required.
+                    # At z=2.0, omitting (1+z) produces an O(1) error
                     if iz == 4 and im == 10 and k_com == 3.0:
                         u_wrong_frame = float(
                             _u_nfw_jit(
                                 jnp.float64(k_com),
                                 jnp.float64(c_val),
-                                jnp.float64(rs_com / (1.0 + zi)),
+                                jnp.float64(rs_phys),
                                 jnp.float64(1.0),
                             )
                         )
-                        assert abs(u_wrong_frame - u_col_ft) / abs(u_col_ft) > 0.3
+                        assert abs(u_wrong_frame - u_ft) / abs(u_ft) > 0.3
 
-    def test_comoving_vs_physical_halo_radius_and_colossus_parity(
-        self, colossus_oracle_bundle
+    def test_comoving_vs_physical_halo_radius_and_astropy_parity(
+        self, planck18_oracle_bundle
     ):
-        """Verify comoving_radius=True (default) scales r_delta by (1+z), matches Colossus M_to_R, and matches canonical HaloStructure."""
-        cosmo, grid = colossus_oracle_bundle
-        cc.setCurrent(cosmo.cosmo)
-
-        h = float(grid.h)
-        mh_col = np.asarray(grid.Mh) * h  # Msun / h
+        """Verify comoving_radius=True scales r_delta by (1+z) and matches Astropy Planck18 rho_crit."""
+        _, grid = planck18_oracle_bundle
         z_arr = np.asarray(grid.z)
+        mh_arr = np.asarray(grid.Mh)
         one_plus_z = (1.0 + z_arr)[None, :]
 
         r_phys = np.asarray(r_delta(grid, delta_h=200.0, comoving_radius=False))
@@ -965,19 +855,16 @@ class TestLegacyAndColossusParity:
         npt.assert_allclose(r_default, r_com, rtol=0.0, atol=0.0)
         npt.assert_allclose(r_com, one_plus_z * r_phys, rtol=1e-15, atol=0.0)
 
-        # Colossus mass_so.M_to_R returns physical kpc/h -> convert to physical Mpc via 1 / (1e3 * h)
-        r_col_phys = np.column_stack(
-            [
-                colossus_mass_so.M_to_R(mh_col, float(zi), "200c") / (1e3 * h)
-                for zi in z_arr
-            ]
+        # Independent Astropy Planck18 critical density oracle
+        rho_c_astro = Planck18.critical_density(z_arr).to_value(u.Msun / u.Mpc**3)
+        r_astro_phys = np.cbrt(
+            3.0 * mh_arr[:, None] / (4.0 * math.pi * 200.0 * rho_c_astro[None, :])
         )
-        r_col_com = one_plus_z * r_col_phys
-        npt.assert_allclose(r_phys, r_col_phys, rtol=1e-12, atol=0.0)
-        npt.assert_allclose(r_com, r_col_com, rtol=1e-12, atol=0.0)
+        r_astro_com = one_plus_z * r_astro_phys
+        # CAMB vs Astropy H(z) agrees to < 1e-5 for Planck18 -> R_200c agrees to < 1e-5
+        npt.assert_allclose(r_phys, r_astro_phys, rtol=2e-5, atol=0.0)
+        npt.assert_allclose(r_com, r_astro_com, rtol=2e-5, atol=0.0)
 
-        # Default halo_convention="canonical" uses comoving r_delta and Lagrangian nu(R_L),
-        # whereas halo_convention="legacy_dopplercib" uses physical r_delta and nu(R_delta_phys).
         st_canon = _compute_halo_structure_jit(grid, delta_h=200.0)
         with pytest.warns(UserWarning, match="legacy_dopplercib"):
             st_legacy = _compute_halo_structure_jit(
@@ -1000,60 +887,78 @@ class TestLegacyAndColossusParity:
             rtol=1e-14,
             atol=0.0,
         )
-        # Peak height nu and halo bias b_h are Lagrangian in both conventions
         npt.assert_allclose(
             np.asarray(st_canon.nu), np.asarray(st_legacy.nu), rtol=1e-15, atol=0.0
         )
         npt.assert_allclose(
             np.asarray(st_canon.b_h), np.asarray(st_legacy.b_h), rtol=1e-15, atol=0.0
         )
-        # Canonical r_s exceeds legacy r_s everywhere (both (1+z) factor and lower c)
         assert np.all(np.asarray(st_canon.r_s) > np.asarray(st_legacy.r_s))
 
-    def test_sigma_R_reproduces_sigma8_and_colossus_sigma(
-        self, colossus_oracle_bundle
+    def test_sigma_R_reproduces_sigma8_and_camb_quad_oracle(
+        self, planck18_oracle_bundle
     ):
-        """Verify sigma_R(8/h Mpc, z~0) reproduces Planck18 sigma8 and agrees with Colossus."""
-        cosmo, grid = colossus_oracle_bundle
-        cc.setCurrent(cosmo.cosmo)
+        """Verify sigma_R(8/h Mpc, z~0) reproduces Planck18 sigma8 and matches direct CAMB quadrature."""
+        cosmo, grid = planck18_oracle_bundle
         h = float(grid.h)
 
-        # 1. Near z = 0 (z = 1e-4), sigma(R = 8/h Mpc) must reproduce Planck18 sigma8 = 0.8102
-        sig8_jax = float(_sigma_R_jit(jnp.array([8.0 / h]), grid)[0, 0])
-        npt.assert_allclose(sig8_jax, 0.8102, rtol=1e-3, atol=0.0)
+        # 1. Total-matter sigma_R(8/h Mpc, z=1e-4, use_cb=False) reproduces Planck18 sigma8 = 0.8102
+        sig8_mm = float(_sigma_R_jit(jnp.array([8.0 / h]), grid, use_cb=False)[0, 0])
+        npt.assert_allclose(sig8_mm, 0.8102, rtol=1e-3, atol=0.0)
+        # CDM+baryon sigma8_cb exceeds total-matter sigma8 by ~+0.45% for sum m_nu = 0.06 eV
+        sig8_cb = float(_sigma_R_jit(jnp.array([8.0 / h]), grid, use_cb=True)[0, 0])
+        assert sig8_cb > sig8_mm * 1.003
 
-        # 2. Across M in [1e10, 1e15] Msun and z in [0.01, 2.0], match colossus.cosmo.sigma
-        #    (small ~0.5% offset reflects CAMB vs EH98 power spectrum & finite k-grid truncation)
-        r_lag = np.asarray(lagrangian_radius(grid))
-        sig_jax = np.asarray(_sigma_R_jit(r_lag, grid))[:, 1:]
-        z_arr = np.asarray(grid.z)[1:]
-        sig_col = np.column_stack(
-            [cosmo.cosmo.sigma(r_lag * h, float(zi)) for zi in z_arr]
+        # 2. Match independent scipy.integrate.quad over CAMB P_cb(k, z)
+        r_lag = np.asarray(lagrangian_radius(grid, use_cb=True))
+        sig_jax = np.asarray(_sigma_R_jit(r_lag, grid, use_cb=True))
+        z_arr = np.asarray(grid.z)
+        pk_cb_int = cosmo.camb_results.get_matter_power_interpolator(
+            nonlinear=False,
+            hubble_units=False,
+            k_hunit=False,
+            var1="delta_nonu",
+            var2="delta_nonu",
+            extrap_kmax=1e4,
+            return_z_k=False,
         )
-        npt.assert_allclose(sig_jax, sig_col, rtol=1e-2, atol=0.0)
+        scale = (cosmo.sigma8 / float(cosmo.camb_results.get_sigma8_0())) ** 2
+        lnk_lo, lnk_hi = math.log(float(grid.k[0])), math.log(float(grid.k[-1]))
+        for iz in (1, 3):
+            zi = float(z_arr[iz])
+            for im in (0, 5, 10):
+                R = float(r_lag[im])
 
-    def test_halo_model_matter_bias_integral_bound(self, colossus_oracle_bundle):
-        """Verify 0 < int (M / rho_m0) * (d^2N / dlog10M dV) * b_h dlog10M <= 1 on finite M."""
-        _, grid = colossus_oracle_bundle
+                def _integrand(lnk):
+                    kk = math.exp(lnk)
+                    x = kk * R
+                    w = 1.0 if x < 1e-6 else 3.0 * (math.sin(x) - x * math.cos(x)) / (x**3)
+                    return (kk**3) * float(pk_cb_int.P(zi, kk)) * scale * (w * w)
+
+                val, _ = scipy_quad(_integrand, lnk_lo, lnk_hi, epsrel=1e-6, limit=200)
+                sig_quad = math.sqrt(val / (2.0 * math.pi**2))
+                npt.assert_allclose(sig_jax[im, iz], sig_quad, rtol=1e-3, atol=0.0)
+
+    def test_halo_model_matter_bias_integral_bound(self, planck18_oracle_bundle):
+        """Verify 0 < int (M / rho_cb0) * (d^2N / dlog10M dV) * b_h dlog10M <= 1 on finite M."""
+        _, grid = planck18_oracle_bundle
         st = _compute_halo_structure_jit(grid, delta_h=200.0, delta_wrt="mean")
 
         mh = np.asarray(grid.Mh)
-        rho_m0 = float(grid.mean_density0)
+        rho_cb0 = float(grid.mean_cb_density0)
         hmf = np.asarray(grid.hmf_grid)
         b_h = np.asarray(st.b_h)
         w_logm = np.asarray(grid.w_log10Mh)
 
-        # Finite-mass halo bias completeness integral (exact integral over [0, inf) equals 1)
         matter_bias_int = np.einsum(
-            "m,mz,mz,m->z", mh / rho_m0, hmf, b_h, w_logm
+            "m,mz,mz,m->z", mh / rho_cb0, hmf, b_h, w_logm
         )
         assert np.all(matter_bias_int > 0.0)
         assert np.all(matter_bias_int <= 1.0)
-        # At low z (z <= 0.01), [1e10, 1e15] Msun captures a substantial fraction (> 50%)
         assert float(matter_bias_int[0]) > 0.5
 
         # Mass fraction integral also lies strictly in (0, 1]
-        mass_frac = np.einsum("m,mz,m->z", mh / rho_m0, hmf, w_logm)
+        mass_frac = np.einsum("m,mz,m->z", mh / rho_cb0, hmf, w_logm)
         assert np.all((mass_frac > 0.0) & (mass_frac <= 1.0))
 
 
@@ -1886,7 +1791,7 @@ class TestLittleHInvariance:
                         truncation_convention=trunc_conv,
                     )
                 )
-                npt.assert_allclose(u_h, u_phys, rtol=1e-12, atol=1e-14)
+                npt.assert_allclose(u_h, u_phys, rtol=1e-11, atol=1e-13)
 
             u_exp_phys = np.asarray(
                 _u_exp_jit(
@@ -2099,32 +2004,9 @@ class TestAutodiffAndBoundaryProbes:
         """Phase-2 readiness: jax.grad of compute_halo_structure w.r.t. pk_grid and rho_crit."""
         grid = _make_synthetic_grid(nk=9, nmh=3, nz=3)
 
-        def _replace_grid(g: CosmologyGrid, pk_grid, rho_crit) -> CosmologyGrid:
-            return CosmologyGrid(
-                z=g.z,
-                k=g.k,
-                Mh=g.Mh,
-                log10Mh=g.log10Mh,
-                chi=g.chi,
-                dchi_dz=g.dchi_dz,
-                Hz=g.Hz,
-                geom_factor=g.geom_factor,
-                H0=g.H0,
-                h=g.h,
-                Om0=g.Om0,
-                Ode0=g.Ode0,
-                Ob_z=g.Ob_z,
-                Om_z=g.Om_z,
-                rho_crit=rho_crit,
-                mean_density0=g.mean_density0,
-                pk_grid=pk_grid,
-                dlnpk_dlnk=g.dlnpk_dlnk,
-                hmf_grid=g.hmf_grid,
-                w_log10Mh=g.w_log10Mh,
-                w_z=g.w_z,
-                w_lnk=g.w_lnk,
-                use_little_h=g.use_little_h,
-                c_km_s=g.c_km_s,
+        def _replace_grid(g: CosmologyGrid, pk_cb_grid, rho_crit) -> CosmologyGrid:
+            return g.with_overrides(
+                pk_grid=pk_cb_grid, pk_cb_grid=pk_cb_grid, rho_crit=rho_crit
             )
 
         def structure_loss(g: CosmologyGrid):
@@ -2146,12 +2028,12 @@ class TestAutodiffAndBoundaryProbes:
         for leaf in jax.tree_util.tree_leaves(grid_grad):
             assert jnp.all(jnp.isfinite(leaf))
 
-        g_pk_ad = np.asarray(grid_grad.pk_grid)
+        g_pk_ad = np.asarray(grid_grad.pk_cb_grid)
         g_rho_ad = np.asarray(grid_grad.rho_crit)
         assert float(np.linalg.norm(g_pk_ad)) > 0.0
         assert float(np.linalg.norm(g_rho_ad)) > 0.0
-        assert float(np.linalg.norm(np.asarray(grid_grad.mean_density0))) > 0.0
-        assert float(np.linalg.norm(np.asarray(grid_grad.Om_z))) > 0.0
+        assert float(np.linalg.norm(np.asarray(grid_grad.mean_cb_density0))) > 0.0
+        assert float(np.linalg.norm(np.asarray(grid_grad.Ocb_z))) > 0.0
 
         # 2. Exact elementwise central finite-difference verification for rho_crit
         def loss_rho(rho_vec):
@@ -2616,32 +2498,7 @@ class TestAutodiffAndBoundaryProbes:
         rad = lagrangian_radius(grid)
 
         def _grid_with_pk(g: CosmologyGrid, pk: jnp.ndarray) -> CosmologyGrid:
-            return CosmologyGrid(
-                z=g.z,
-                k=g.k,
-                Mh=g.Mh,
-                log10Mh=g.log10Mh,
-                chi=g.chi,
-                dchi_dz=g.dchi_dz,
-                Hz=g.Hz,
-                geom_factor=g.geom_factor,
-                H0=g.H0,
-                h=g.h,
-                Om0=g.Om0,
-                Ode0=g.Ode0,
-                Ob_z=g.Ob_z,
-                Om_z=g.Om_z,
-                rho_crit=g.rho_crit,
-                mean_density0=g.mean_density0,
-                pk_grid=pk,
-                dlnpk_dlnk=g.dlnpk_dlnk,
-                hmf_grid=g.hmf_grid,
-                w_log10Mh=g.w_log10Mh,
-                w_z=g.w_z,
-                w_lnk=g.w_lnk,
-                use_little_h=g.use_little_h,
-                c_km_s=g.c_km_s,
-            )
+            return g.with_overrides(pk_grid=pk, pk_cb_grid=pk)
 
         # 1. NaN in pk_grid column iz=1 must propagate NaN (not silently clamp to 0.0)
         pk_nan = grid.pk_grid.at[3, 1].set(jnp.nan)

@@ -51,20 +51,31 @@ def test_cosmology_defaults_to_astropy_planck18():
     k = np.logspace(-2, 0, 10)
     Mh = np.logspace(11, 13, 5)
 
-    cos = Cosmology(z, k, Mh, use_little_h=False)
-    npt.assert_allclose(cos.Om0, Planck18.Om0, rtol=1e-5)
+    with pytest.warns(UserWarning, match="Massive neutrinos active"):
+        cos = Cosmology(z, k, Mh, use_little_h=False)
+    # Astropy Planck18.Om0 = 0.30966 is CDM+baryons (Ocb0); total matter Om0 = Ocb0 + Onu0 (~0.31107)
+    npt.assert_allclose(cos.Ocb0, Planck18.Om0, rtol=1e-5)
+    npt.assert_allclose(cos.Om0, cos.Ocb0 + cos.Onu0, rtol=1e-14)
+    npt.assert_allclose(cos.Om0, Planck18.Om0 + Planck18.Onu0, rtol=2e-4)
     npt.assert_allclose(cos.H0, Planck18.H0.value, rtol=1e-5)
+    npt.assert_allclose(cos.mnu, 0.06, rtol=1e-12)
     assert cos.pk_grid.shape == (len(k), len(z))
+    assert cos.pk_cb_grid.shape == (len(k), len(z))
+    assert cos.dlnpk_dlnk.shape == (len(k), len(z))
     assert cos.hmf_grid.shape == (len(Mh), len(z))
+    # Massive neutrinos suppress total matter relative to CDM+baryons on small scales
+    assert np.all(cos.pk_cb_grid[-1] > cos.pk_grid[-1])
 
 
-def test_cosmology_accepts_colossus_preset_and_custom_astropy():
+def test_cosmology_accepts_preset_and_custom_astropy():
     z = np.array([0.5, 1.0])
     k = np.logspace(-2, 0, 10)
     Mh = np.logspace(11, 13, 5)
 
-    cos_col = Cosmology(z, k, Mh, colossus_cosmo_name="planck18", use_little_h=False)
-    npt.assert_allclose(cos_col.Om0, 0.3111, rtol=1e-3)
+    cos_massless = Cosmology(z, k, Mh, preset="planck18_massless", use_little_h=False)
+    npt.assert_allclose(cos_massless.Om0, 0.3111, rtol=1e-4)
+    assert cos_massless.mnu == 0.0
+    npt.assert_allclose(cos_massless.pk_cb_grid, cos_massless.pk_grid, rtol=0.0, atol=0.0)
 
     custom = FlatLambdaCDM(H0=70.0, Om0=0.30, Ob0=0.05, Tcmb0=2.7255)
     cos_custom = Cosmology(
@@ -72,6 +83,7 @@ def test_cosmology_accepts_colossus_preset_and_custom_astropy():
     )
     npt.assert_allclose(cos_custom.Om0, 0.30, rtol=1e-5)
     npt.assert_allclose(cos_custom.H0, 70.0, rtol=1e-5)
+    assert cos_custom.mnu == 0.0
 
 
 def test_cosmology_rejects_ambiguous_dual_specification():
@@ -79,7 +91,7 @@ def test_cosmology_rejects_ambiguous_dual_specification():
     k = np.logspace(-2, 0, 10)
     Mh = np.logspace(11, 13, 5)
     with pytest.raises(ValueError, match="at most one"):
-        Cosmology(z, k, Mh, colossus_cosmo_name="planck18", astropy_cosmo=Planck18)
+        Cosmology(z, k, Mh, preset="planck18_massless", astropy_cosmo=Planck18)
 
 
 def test_shot_noise_color_correction_order():

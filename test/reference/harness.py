@@ -121,14 +121,16 @@ def load_reference_cibauto():
 def build_cosmology(z, k, pk_ref=None, mass=MASS):
     """galCIB Cosmology with the reference P(k) injected.
 
-    Injection matters: sigma(R) -> nu -> bias and c(M,z) all read
-    `cosmo.pk_grid`, so overriding it propagates consistently through the halo
-    model. The HMF comes from colossus independently and already matches.
+    Uses the massless ``"planck18_massless"`` CAMB preset for like-for-like
+    comparison against legacy DopplerCIB. Injection matters: sigma(R) -> nu ->
+    bias and c(M,z) all read ``cosmo.pk_grid``, so overriding it propagates
+    consistently through the halo model.
     """
     from galCIB import Cosmology
 
-    cos = Cosmology(z, k, mass, colossus_cosmo_name="planck18", use_little_h=False)
+    cos = Cosmology(z, k, mass, preset="planck18_massless", use_little_h=False)
     if pk_ref is not None:
         assert pk_ref.shape == cos.pk_grid.shape, (pk_ref.shape, cos.pk_grid.shape)
         cos.pk_grid = pk_ref
+        cos.pk_cb_grid = pk_ref
     return cos

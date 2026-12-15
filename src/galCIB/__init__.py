@@ -32,6 +32,8 @@ from .halo import (
     HaloStructure,
     compute_halo_structure,
     evaluate_profile,
+    tinker08_hmf,
+    tinker08_multiplicity,
 )
 
 __all__ = [
@@ -76,6 +78,8 @@ __all__ = [
     "compute_halo_structure",
     "HALO_PROFILE_REGISTRY",
     "evaluate_profile",
+    "tinker08_hmf",
+    "tinker08_multiplicity",
 ]
 
 __version__ = "0.1.0"

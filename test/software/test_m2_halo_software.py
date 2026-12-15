@@ -126,11 +126,15 @@ class TestExportsAndHygiene:
             "HaloStructure",
             "compute_halo_structure",
             "tophat_window",
+            "dln_tophat_window_dlnx",
             "lagrangian_radius",
             "r_delta",
             "sigma_R",
+            "sigma_R_and_dln_sigma_dlnM",
             "peak_height_nu",
             "diemer_kravtsov_concentration",
+            "tinker08_multiplicity",
+            "tinker08_hmf",
             "tinker10_bias",
             "u_nfw",
             "u_exp",
@@ -376,7 +380,7 @@ class TestHaloStructureContract:
 
         children, aux = s.tree_flatten()
         assert len(children) == 5
-        assert aux == (delta_h, delta_wrt, use_mean, halo_convention)
+        assert aux == (delta_h, delta_wrt, use_mean, halo_convention, True)
 
         restored = jax.tree_util.tree_unflatten(treedef, leaves)
         assert isinstance(restored, HaloStructure)
@@ -384,6 +388,7 @@ class TestHaloStructureContract:
         assert restored.delta_wrt == delta_wrt
         assert restored.use_mean_concentration is use_mean
         assert restored.halo_convention == halo_convention
+        assert restored.use_cb is True
         for orig, rec in zip(leaves, jax.tree_util.tree_leaves(restored)):
             npt.assert_array_equal(rec, orig)
 

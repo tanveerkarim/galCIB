@@ -24,7 +24,7 @@ def _compute_default_concentration(r200, cosmo):
     alpha_median, alpha_mean = 1.12, 1.40
     beta_median, beta_mean = 1.69, 0.67
     _nu = _nu_delta(r200, cosmo) # shape (Mh, z)
-    n_k = _interpolate_grad_over_kR(cosmo)[:,np.newaxis] # shape (Mh, z)
+    n_k = _interpolate_grad_over_kR(cosmo) # shape (Mh, z) or (Mh, 1)
     
     if use_mean:
         c_min = phi0_mean + phi1_mean * n_k
@@ -41,13 +41,15 @@ def _interpolate_grad_over_kR(cosmo):
     """
     Returns interpolated dlnpk_dlnk based on
     the wavenumber corresponding to Lagrangian radii
-    of the halo masses. 
+    of the halo masses.
     """
-    
     kr = _compute_k_R(cosmo)
-    dlnpk_dlnk_interped = np.interp(kr, cosmo.k, 
-                                    cosmo.dlnpk_dlnk)
-    return dlnpk_dlnk_interped
+    dlnpk = np.asarray(cosmo.dlnpk_dlnk)
+    if dlnpk.ndim == 2:
+        return np.column_stack(
+            [np.interp(kr, cosmo.k, dlnpk[:, j]) for j in range(dlnpk.shape[1])]
+        )
+    return np.interp(kr, cosmo.k, dlnpk)[:, np.newaxis]
 
 
 def _compute_k_R(cosmo):
@@ -162,14 +164,14 @@ def _W(rk):
     return res 
 
 def _compute_r_star(r200, c200c):
-    """
+    r"""
     Characteristic radius also called r_s in other literature.
     Physically refers to the transition point where the halo
-    goes from a more concentrated inner region to a more 
-    diffuse outer region. 
-    
-    $ c \equiv \frac{r_{200}{r_s}$
-    
+    goes from a more concentrated inner region to a more
+    diffuse outer region.
+
+    $ c \equiv \frac{r_{200}}{r_s}$
+
     Returns:
         res : (Mh, z)
     """
