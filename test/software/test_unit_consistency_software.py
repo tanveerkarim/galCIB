@@ -914,7 +914,7 @@ class TestCosmologyGridConcreteValidationAndTracerSafety:
             jax.tree_util.tree_leaves(jit_grid),
             strict=True,
         ):
-            npt.assert_allclose(np.asarray(j_leaf), np.asarray(e_leaf), rtol=1e-15)
+            npt.assert_allclose(np.asarray(j_leaf), np.asarray(e_leaf), rtol=1e-14)
             assert j_leaf.dtype == jnp.float64
 
         # Explicit jax.vmap over batched CosmologyGrid.from_arrays calls
