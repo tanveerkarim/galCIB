@@ -12,7 +12,7 @@ env:
 jobs:
   build:
 
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -30,9 +30,7 @@ jobs:
       with:
         version: ${{ env.UV_VERSION }}
         python-version: ${{ matrix.python-version }}
-
-    - name: Install the project
-      run: uv sync --locked
+        enable-cache: false
 
     - name: Build
       run: uv build --no-cache

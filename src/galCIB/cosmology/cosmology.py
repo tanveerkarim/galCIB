@@ -225,8 +225,9 @@ class Cosmology:
             eigenstates.
         use_little_h: If ``True``, input/output ``k``, ``Mh``, ``chi``,
             ``dchi_dz``, ``pk_grid``, ``pk_cb_grid``, and ``hmf_grid`` use
-            little-``h`` units; ``False`` (default) uses physical ``h``-free
-            units.
+            little-``h`` units and a ``UserWarning`` is emitted; ``False``
+            (default) uses canonical ``h``-free comoving units. Must be a
+            Python ``bool``.
         hmf_grid: Optional user-supplied custom halo mass function array of
             shape ``(NMh, Nz)`` in the active unit convention
             (``Mpc^-3 dex^-1`` or ``h^3 Mpc^-3 dex^-1``). When supplied,
@@ -303,7 +304,11 @@ class Cosmology:
             raise ValueError("Mh must be finite and strictly positive.")
 
         self.log10Mh = np.log10(self.Mh)
-        self.use_little_h = bool(use_little_h)
+        if not isinstance(use_little_h, bool):
+            raise TypeError(
+                f"use_little_h must be a bool (True or False), got {use_little_h!r}."
+            )
+        self.use_little_h = use_little_h
         self.c = _SPEED_OF_LIGHT_KM_S
         self.preset = preset
         self.astropy_cosmo = astropy_cosmo
@@ -404,6 +409,11 @@ class Cosmology:
             self._custom_hmf_grid = None
 
         self._load_camb(camb_kmax=camb_kmax)
+
+        if self.use_little_h:
+            from .grid import _warn_little_h_basis
+
+            _warn_little_h_basis(stacklevel=3)
 
         if self.mnu > 0.0:
             astropy_note = (
