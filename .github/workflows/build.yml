@@ -30,6 +30,7 @@ jobs:
       with:
         version: ${{ env.UV_VERSION }}
         python-version: ${{ matrix.python-version }}
+        enable-cache: false
 
     - name: Build
       run: uv build --no-cache
