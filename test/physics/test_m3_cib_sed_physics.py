@@ -154,7 +154,7 @@ def test_y23_sed_legacy_parity_100ghz_fix_and_m21_flatness(
 def test_y23_sed_scipy_simpson_nquad512_and_sub1hz_projection(
     camb_grid_mnu, planck_bandpasses_all, planck_bandpasses_512
 ):
-    """Native Y23 matches scipy.simpson (<2e-14); n_quad=512 (<2e-5 SED, <1e-4 alpha); sub-1-Hz safe."""
+    """Native Y23 matches scipy.simpson (<1e-13); n_quad=512 (<2e-5 SED, <1e-4 alpha); sub-1-Hz safe."""
     p = Y23_SED_SPEC.defaults()
     L0 = 10.0 ** p["log10L0"]
     beta, T0, alpha, gamma = p["beta_dust"], p["T0"], p["alpha_dust"], p["gamma_dust"]
@@ -178,8 +178,8 @@ def test_y23_sed_scipy_simpson_nquad512_and_sub1hz_projection(
         s_ref[b] = (L0 * simpson(th * resp[:, None], x=nu_obs, axis=0) / norm) / ((chi_mpc**2) * (1.0 + z))
 
     s_native = np.asarray(_sed_y23_jit(camb_grid_mnu, planck_bandpasses_all, p))
-    # <= 2e-14 (~70 ULP float64 summation rounding across ~16,800 HFI FTS nodes; observed max 1.57e-14)
-    np.testing.assert_allclose(s_native, s_ref, rtol=2e-14, atol=0.0)
+    # <= 1e-13 (~450 ULP float64 summation/libm rounding across ~16,800 HFI FTS nodes; observed 1.6–2.3e-14 across CPUs)
+    np.testing.assert_allclose(s_native, s_ref, rtol=1e-13, atol=0.0)
 
     bp_512_all = load_planck_bandpasses(_FILTER_DIR, n_quad=512)
     np.testing.assert_allclose(np.asarray(_sed_y23_jit(camb_grid_mnu, bp_512_all, p)), s_native, rtol=2e-5, atol=0.0)
