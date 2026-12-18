@@ -153,8 +153,9 @@ def test_cib_emissivity_pytree_jit_eval_shape_and_vmap(
         eager = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_params=sfr_p, sed_params=sed_p, ncen_ir="Zheng05", ncen_ir_params=ncen_p, Nm_sub=_NM_SUB)
         jitted = _JIT_EVAL(synthetic_grid, planck_bandpasses_512, sfr_params=sfr_p, sed_params=sed_p, ncen_ir="Zheng05", ncen_ir_params=ncen_p, Nm_sub=_NM_SUB)
     assert (sfr_p, sed_p, ncen_p) == orig and jitted.nu_eff_ghz == planck_bandpasses_512.nu_eff_ghz
-    np.testing.assert_allclose(jitted.dj_cen, eager.dj_cen, rtol=1e-12, atol=0.0)
-    np.testing.assert_allclose(jitted.dj_sub, eager.dj_sub, rtol=1e-12, atol=0.0)
+    # rtol=1e-11 accommodates cross-CPU XLA JIT-vs-eager FMA fusion on 1e-220 deep erfc/Gaussian tails
+    np.testing.assert_allclose(jitted.dj_cen, eager.dj_cen, rtol=1e-11, atol=0.0)
+    np.testing.assert_allclose(jitted.dj_sub, eager.dj_sub, rtol=1e-11, atol=0.0)
 
     # jax.vmap over sfr_params, sed_params, and ncen_ir_params (+ batched .shape/.n_bands).
     eta_b, t0_b, mmin_b = jnp.array([0.30, 0.42, 0.55]), jnp.array([19.0, 21.13, 24.0]), jnp.array([11.0, 11.8, 12.6])

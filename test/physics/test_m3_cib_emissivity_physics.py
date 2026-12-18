@@ -303,7 +303,8 @@ def test_y23_chi2_one_plus_z_cancellation(synthetic_grid, synthetic_grid_h, plan
     theta_filt = jnp.sum(planck_bandpasses_512.weights[:, :, None] * th, axis=1)
     sfr_raw = evaluate_sfr(synthetic_grid, sfr_p, model="M21")
     dj_oracle = ((10.0 ** sed_p["log10L0"]) / KENNICUTT_K) * theta_filt[:, None, :] * (r_base.ncen_ir * sfr_raw.sfr_cen)[None, :, :]
-    np.testing.assert_allclose(np.asarray(r_base.dj_cen), np.asarray(dj_oracle), rtol=1e-12, atol=0.0)
+    # rtol=1e-11 accommodates cross-CPU XLA JIT-vs-eager FMA fusion on 1e-220 deep Gaussian tails
+    np.testing.assert_allclose(np.asarray(r_base.dj_cen), np.asarray(dj_oracle), rtol=1e-11, atol=0.0)
 
 
 # 3. End-to-end AD vs. central finite differences & numerical edge cases
