@@ -179,6 +179,8 @@ def _validate_kennicutt_k(kennicutt_k: Any) -> float:
 def _validate_nu_eff(
     nu_eff_ghz: Sequence[float] | Iterable[float] | None,
     n_bands: int,
+    *,
+    band_label: str = "snu",
 ) -> tuple[float, ...] | None:
     if nu_eff_ghz is None:
         return None
@@ -190,7 +192,7 @@ def _validate_nu_eff(
     raw = tuple(nu_eff_ghz)
     if len(raw) != n_bands:
         raise ValueError(
-            f"nu_eff_ghz length ({len(raw)}) must match snu band count ({n_bands})."
+            f"nu_eff_ghz length ({len(raw)}) must match {band_label} band count ({n_bands})."
         )
     freqs_list: list[float] = []
     for f in raw:
