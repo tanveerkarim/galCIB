@@ -5,6 +5,7 @@ Centralizes CAMB cosmology construction so ``test/software/`` and
 paying repeated CAMB initialization overhead.
 """
 
+from pathlib import Path
 import warnings
 
 import numpy as np
@@ -13,9 +14,16 @@ import pytest
 from galCIB.cosmology.cosmology import Cosmology
 from galCIB.cosmology.grid import CosmologyGrid
 from galCIB.numerics.config import enable_x64
+from galCIB.physics.cib.sed import (
+    BandpassSet,
+    TabulatedSED,
+    load_m21_planck_sed,
+    load_planck_bandpasses,
+)
 
 enable_x64()
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 _Z_CAMB = np.linspace(0.05, 4.0, 21)
 _K_CAMB = np.logspace(-3, 1, 80)
 _MH_CAMB = np.logspace(8, 15, 71)
@@ -123,3 +131,27 @@ def synthetic_grid_h(synthetic_grid: CosmologyGrid) -> CosmologyGrid:
             pk_cb_grid=synthetic_grid.pk_cb_grid * (h**3),
             hmf_grid=synthetic_grid.hmf_grid / (h**3),
         )
+
+
+@pytest.fixture(scope="session")
+def planck_bandpasses_all() -> BandpassSet:
+    """Exact native observed-frame Planck HFI bandpasses (all 6 channels)."""
+    return load_planck_bandpasses(_REPO_ROOT / "data" / "minimal" / "filters")
+
+
+@pytest.fixture(scope="session")
+def planck_bandpasses_512() -> BandpassSet:
+    """Compressed n_quad=512 Planck HFI bandpasses (353, 545, 857 GHz) for fast tests."""
+    return load_planck_bandpasses(
+        _REPO_ROOT / "data" / "minimal" / "filters",
+        nu_obs=(353.0, 545.0, 857.0),
+        n_quad=512,
+    )
+
+
+@pytest.fixture(scope="session")
+def m21_planck_sed_all() -> TabulatedSED:
+    """Tabulated Maniyar+2021 Planck HFI effective SEDs (all 6 channels)."""
+    return load_m21_planck_sed(
+        _REPO_ROOT / "data" / "minimal" / "cib" / "filtered_snu_planck.fits"
+    )
