@@ -136,14 +136,14 @@ def synthetic_grid_h(synthetic_grid: CosmologyGrid) -> CosmologyGrid:
 @pytest.fixture(scope="session")
 def planck_bandpasses_all() -> BandpassSet:
     """Exact native observed-frame Planck HFI bandpasses (all 6 channels)."""
-    return load_planck_bandpasses(_REPO_ROOT / "data" / "filters")
+    return load_planck_bandpasses(_REPO_ROOT / "data" / "minimal" / "filters")
 
 
 @pytest.fixture(scope="session")
 def planck_bandpasses_512() -> BandpassSet:
     """Compressed n_quad=512 Planck HFI bandpasses (353, 545, 857 GHz) for fast tests."""
     return load_planck_bandpasses(
-        _REPO_ROOT / "data" / "filters",
+        _REPO_ROOT / "data" / "minimal" / "filters",
         nu_obs=(353.0, 545.0, 857.0),
         n_quad=512,
     )
@@ -152,4 +152,6 @@ def planck_bandpasses_512() -> BandpassSet:
 @pytest.fixture(scope="session")
 def m21_planck_sed_all() -> TabulatedSED:
     """Tabulated Maniyar+2021 Planck HFI effective SEDs (all 6 channels)."""
-    return load_m21_planck_sed(_REPO_ROOT / "data" / "filtered_snu_planck.fits")
+    return load_m21_planck_sed(
+        _REPO_ROOT / "data" / "minimal" / "cib" / "filtered_snu_planck.fits"
+    )

@@ -33,8 +33,8 @@ from galCIB.physics.cib.sed import (
 enable_x64()
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_FITS_PATH = _REPO_ROOT / "data" / "filtered_snu_planck.fits"
-_FILTER_DIR = _REPO_ROOT / "data" / "filters"
+_FITS_PATH = _REPO_ROOT / "data" / "minimal" / "cib" / "filtered_snu_planck.fits"
+_FILTER_DIR = _REPO_ROOT / "data" / "minimal" / "filters"
 _HFI_FREQS = (100.0, 143.0, 217.0, 353.0, 545.0, 857.0)
 _Y23_PARAMS = ("log10L0", "beta_dust", "T0", "alpha_dust", "gamma_dust")
 _Y23_SHAPE = ("beta_dust", "T0", "alpha_dust", "gamma_dust")
@@ -84,6 +84,8 @@ def _load_raw_planck_filters() -> dict[float, tuple[np.ndarray, np.ndarray]]:
     """Independently parse native Planck HFI filter curves [Hz, response]."""
     out: dict[float, tuple[np.ndarray, np.ndarray]] = {}
     for p in sorted(_FILTER_DIR.iterdir()):
+        if not p.is_file():
+            continue
         m = _HFI_RE.search(p.name)
         if m:
             arr = np.loadtxt(p, comments="#")

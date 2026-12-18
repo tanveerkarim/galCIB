@@ -30,7 +30,8 @@ from galCIB.physics.cib import (
 from galCIB.physics.cib import sed as sed_mod
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_FILTER_DIR, _M21_FITS = _REPO_ROOT / "data" / "filters", _REPO_ROOT / "data" / "filtered_snu_planck.fits"
+_FILTER_DIR = _REPO_ROOT / "data" / "minimal" / "filters"
+_M21_FITS = _REPO_ROOT / "data" / "minimal" / "cib" / "filtered_snu_planck.fits"
 
 # Reusable module-level JIT callables (avoid repeated XLA compilation per test).
 _JIT_NU0, _JIT_THETA, _JIT_ALPHA = jax.jit(nu0_y23), jax.jit(theta_y23), jax.jit(doppler_alpha_y23)
