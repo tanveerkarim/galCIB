@@ -97,10 +97,10 @@ def test_public_exports_registry_and_central_specs(
         ModelSpec(name="Const", params=(ParamSpec("f", 0.5, (0.0, 1.0)),), description="Constant fraction."),
     )
     assert "Const" in custom_reg and "Const" not in NCEN_IR_REGISTRY
-    res_def = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, ncen_ir="Const", ncen_ir_registry=custom_reg, Nm_sub=_NM_SUB)
+    res_def = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", ncen_ir="Const", ncen_ir_registry=custom_reg, Nm_sub=_NM_SUB)
     np.testing.assert_allclose(res_def.ncen_ir, 0.5, rtol=0.0, atol=1e-15)
     res = evaluate_cib_emissivity(
-        synthetic_grid, planck_bandpasses_512, ncen_ir="Const", ncen_ir_params={"f": 0.4}, ncen_ir_registry=custom_reg, Nm_sub=_NM_SUB
+        synthetic_grid, planck_bandpasses_512, sfr_model="Y23", ncen_ir="Const", ncen_ir_params={"f": 0.4}, ncen_ir_registry=custom_reg, Nm_sub=_NM_SUB
     )
     np.testing.assert_allclose(res.ncen_ir, 0.4, rtol=0.0, atol=1e-15)
     with pytest.raises(KeyError, match="Unknown parameter"):
@@ -184,18 +184,18 @@ def test_ncen_ir_dispatch_all_pathways(
     synthetic_grid: CosmologyGrid, planck_bandpasses_512: BandpassSet
 ) -> None:
     nm, nz = synthetic_grid.NMh, synthetic_grid.Nz
-    base = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, ncen_ir=None, Nm_sub=_NM_SUB)
+    base = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", ncen_ir=None, Nm_sub=_NM_SUB)
     np.testing.assert_array_equal(base.ncen_ir, jnp.ones((nm, nz), dtype=jnp.float64))
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         for name, hod_obj, raw_fn in (("Zheng05", ZHENG05_HOD, ncen_zheng05), ("DESI-ELG", DESI_ELG_HOD, ncen_mhmq), ("GHOD", GHOD_HOD, ncen_ghod)):
-            r_str = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, ncen_ir=name, Nm_sub=_NM_SUB)
+            r_str = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", ncen_ir=name, Nm_sub=_NM_SUB)
             occ = hod_obj.evaluate(synthetic_grid, None)
             for other in (
-                evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, ncen_ir=hod_obj, Nm_sub=_NM_SUB),
-                evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, ncen_ir=occ, Nm_sub=_NM_SUB),
-                evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, ncen_ir=raw_fn, Nm_sub=_NM_SUB),
+                evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", ncen_ir=hod_obj, Nm_sub=_NM_SUB),
+                evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", ncen_ir=occ, Nm_sub=_NM_SUB),
+                evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", ncen_ir=raw_fn, Nm_sub=_NM_SUB),
             ):
                 np.testing.assert_allclose(other.ncen_ir, r_str.ncen_ir, rtol=1e-15, atol=0.0)
                 np.testing.assert_allclose(other.dj_cen, r_str.dj_cen, rtol=1e-15, atol=0.0)
@@ -237,7 +237,7 @@ def test_ncen_ir_dispatch_all_pathways(
         (w_m[:, None] * w_z[None, :], w_m[:, None] * w_z[None, :]),
     ):
         c_arr = combine_cib_emissivity(synthetic_grid, sfr, snu, ncen_ir=arr_in)
-        e_arr = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, ncen_ir=arr_in, Nm_sub=_NM_SUB)
+        e_arr = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", ncen_ir=arr_in, Nm_sub=_NM_SUB)
         np.testing.assert_allclose(c_arr.ncen_ir, exp_2d, rtol=0.0, atol=1e-15)
         np.testing.assert_allclose(c_arr.dj_cen, c_base.dj_cen * exp_2d[None, :, :], rtol=1e-14)
         np.testing.assert_allclose(c_arr.dj_sub, c_base.dj_sub, rtol=0.0, atol=0.0)
@@ -259,8 +259,8 @@ def test_sed_model_inference_and_use_little_h_warnings(
     synthetic_grid: CosmologyGrid, synthetic_grid_h: CosmologyGrid,
     planck_bandpasses_512: BandpassSet, m21_planck_sed_all: TabulatedSED,
 ) -> None:
-    y23_inf = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, Nm_sub=_NM_SUB)
-    y23_exp = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sed_model="Y23", Nm_sub=_NM_SUB)
+    y23_inf = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", Nm_sub=_NM_SUB)
+    y23_exp = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", sed_model="Y23", Nm_sub=_NM_SUB)
     assert y23_inf.nu_eff_ghz == planck_bandpasses_512.nu_eff_ghz
     np.testing.assert_array_equal(y23_inf.dj_tot, y23_exp.dj_tot)
 
@@ -286,6 +286,20 @@ def test_sed_model_inference_and_use_little_h_warnings(
         evaluate_cib_emissivity(synthetic_grid, m21_planck_sed_all, sed_model="Y23", Nm_sub=_NM_SUB)
     with pytest.raises(TypeError, match="TabulatedSED"):
         evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sed_model="M21", Nm_sub=_NM_SUB)
+
+    # eta_max / log10L0 degeneracy UserWarning for M21 + Y23 (eta_max != 1.0), silent for eta_max == 1.0 & M21 + M21.
+    with warnings.catch_warnings(record=True) as rec_deg:
+        warnings.simplefilter("always")
+        evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, Nm_sub=_NM_SUB)
+    deg_w = [w for w in rec_deg if issubclass(w.category, UserWarning) and "degenerate" in str(w.message)]
+    assert len(deg_w) == 1 and deg_w[0].filename == __file__
+
+    with warnings.catch_warnings(record=True) as rec_clean:
+        warnings.simplefilter("always")
+        evaluate_cib_emissivity(synthetic_grid, m21_planck_sed_all, Nm_sub=_NM_SUB)
+        evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="Y23", Nm_sub=_NM_SUB)
+        evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_model="M21", sfr_params={**M21_SFR_SPEC.defaults(), "eta_max": 1.0}, Nm_sub=_NM_SUB)
+    assert [w for w in rec_clean if issubclass(w.category, UserWarning) and "degenerate" in str(w.message)] == []
 
     # Bernoulli > 1 UserWarning for default GHOD.
     with warnings.catch_warnings(record=True) as rec_ghod:

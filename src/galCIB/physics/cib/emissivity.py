@@ -892,11 +892,20 @@ def evaluate_cib_emissivity(
     ``sed_registry``, and any swappable central IR HOD ``ncen_ir`` via
     :func:`combine_cib_emissivity`.
 
-    Performance note for HMC / reverse-mode AD:
-        When using the parametric ``"Y23"`` SED with Planck HFI bandpasses,
-        pass a compressed :class:`BandpassSet` (e.g., ``n_quad=512``, accurate
-        to ``<= 2e-5`` vs. native) for HMC sampling to avoid multi-GB reverse-mode
-        intermediates from the 16,819-node native FTS grid.
+    Performance & parameterization notes:
+        - **``eta_max`` / ``log10L0`` degeneracy:** Under ``sed_model="M21"``,
+          the tabulated SED has fixed normalization (``L_0 = 1``) so
+          ``eta_max`` sets the amplitude. Under ``sed_model="Y23"``, ``log10L0``
+          is an overall normalization completely degenerate with ``eta_max``
+          (Yan+2023); fix ``eta_max = 1.0`` and let ``log10L0`` carry the
+          amplitude. Pairing ``sed_model="Y23"`` with concrete ``eta_max != 1.0``
+          (including default ``sfr_model="M21"`` with ``sfr_params=None``) emits
+          a ``UserWarning``.
+        - **HMC / reverse-mode AD memory:** When using ``sed_model="Y23"`` with
+          Planck HFI bandpasses, pass a compressed :class:`BandpassSet` (e.g.,
+          ``n_quad=512``, accurate to ``<= 2e-5`` vs. native) for HMC sampling
+          to avoid multi-GB reverse-mode intermediates from the 16,819-node
+          native FTS grid.
 
     When wrapping with ``jax.jit``, mark static options via ``static_argnames``
     (``sfr_model``, ``sed_model``, ``evolve_z``, ``f_sub``, ``Nm_sub``,
@@ -1071,6 +1080,34 @@ def evaluate_cib_emissivity(
     sed_fn = sed_registry.get(resolved_sed_model)
     snu_grid = sed_fn(safe_grid, sed_provider, sed_params)
     nu_eff = getattr(sed_provider, "nu_eff_ghz", None)
+
+    # Warn when pairing parametric Y23 SED (free log10L0) with concrete eta_max != 1.0,
+    # since eta_max is completely degenerate with L0 (Yan+2023).
+    if resolved_sed_model == "Y23":
+        raw_eta = (
+            sfr_registry.get_spec(sfr_model).defaults().get("eta_max")
+            if sfr_params is None
+            else sfr_params.get("eta_max")
+        )
+        if raw_eta is not None:
+            try:
+                eta_val = float(jnp.asarray(raw_eta, dtype=jnp.float64))
+                if math.isfinite(eta_val) and not math.isclose(eta_val, 1.0, rel_tol=0.0, abs_tol=1e-12):
+                    warnings.warn(
+                        f"sfr_model='{sfr_model}' with eta_max={eta_val:g} paired with "
+                        "sed_model='Y23': eta_max cannot be constrained because it is "
+                        "completely degenerate with the parametric Y23 SED normalization "
+                        "log10L0 (Yan+2023). Fix eta_max=1.0 and sample log10L0 instead.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+            except (
+                jax.errors.TracerBoolConversionError,
+                jax.errors.ConcretizationTypeError,
+                TypeError,
+                ValueError,
+            ):
+                pass
 
     return _combine_cib_emissivity_impl(
         grid,

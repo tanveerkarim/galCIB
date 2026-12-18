@@ -219,7 +219,7 @@ def test_exact_h2_scaling_downstream_invariance_and_planck_sanity(
 
 def test_linearity_invariance_and_dispatch_consistency(synthetic_grid, planck_bandpasses_512):
     """Verify scaling linearity, exact dj_sub invariance, dispatch parity, and analytic ncen oracles."""
-    sfr_p, sed_p = M21_SFR_SPEC.defaults(), Y23_SED_SPEC.defaults()
+    sfr_p, sed_p = {**M21_SFR_SPEC.defaults(), "eta_max": 1.0}, Y23_SED_SPEC.defaults()
     r_none = evaluate_cib_emissivity(synthetic_grid, planck_bandpasses_512, sfr_params=sfr_p, sed_params=sed_p)
     r_zero = evaluate_cib_emissivity(
         synthetic_grid, planck_bandpasses_512, sfr_params=sfr_p, sed_params=sed_p,
