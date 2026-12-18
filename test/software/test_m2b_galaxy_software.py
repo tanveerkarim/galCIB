@@ -194,8 +194,8 @@ def _make_custom_hod(
 
 class TestExportsAndHygiene:
     def test_physics_galaxy_and_legacy_public_exports(self):
-        # galCIB.physics exports galaxy submodule
-        assert physics_mod.__all__ == ["galaxy"]
+        # galCIB.physics exports galaxy submodule (extensible as cib/tsz/ksz land)
+        assert "galaxy" in physics_mod.__all__
         assert physics_mod.galaxy is galaxy_mod
 
         # Pure-JAX galCIB.physics.galaxy exports
