@@ -166,6 +166,9 @@ class CosmologyGrid:
             ``chi(z_*)``, scalar ``()`` [``cMpc`` or ``cMpc / h``].
         Ok0: Present spatial curvature density parameter ``Omega_k,0`` (static
             metadata, finite float, default ``0.0``).
+        pk_nl_grid: Optional nonlinear total-matter power spectrum
+            ``P_mm^nl(k, z)`` (e.g., from CAMB Halofit/HMCode), shape
+            ``(Nk, Nz)`` [``cMpc^3`` or ``(cMpc / h)^3``].
     """
 
     z: Array
@@ -201,6 +204,7 @@ class CosmologyGrid:
     c_km_s: float = _SPEED_OF_LIGHT_KM_S
     chi_star: Array | None = None
     Ok0: float = 0.0
+    pk_nl_grid: Array | None = None
 
     def tree_flatten(self) -> tuple[tuple[Array | None, ...], tuple[bool, float, float]]:
         children = (
@@ -234,6 +238,7 @@ class CosmologyGrid:
             self.mean_cb_density0,
             self.mnu,
             self.chi_star,
+            self.pk_nl_grid,
         )
         aux = (self.use_little_h, self.c_km_s, self.Ok0)
         return children, aux
@@ -249,6 +254,7 @@ class CosmologyGrid:
             c_km_s=c_km_s,
             chi_star=children[29],
             Ok0=ok0,
+            pk_nl_grid=children[30],
         )
 
     @property
@@ -319,6 +325,15 @@ class CosmologyGrid:
         if self.use_little_h:
             return self.chi_star / self.h
         return self.chi_star
+
+    @property
+    def pk_nl_mpc3(self) -> Array | None:
+        """Nonlinear total-matter ``P_mm^nl(k, z)`` in ``h``-free ``cMpc^3``, shape ``(Nk, Nz)`` or ``None``."""
+        if self.pk_nl_grid is None:
+            return None
+        if self.use_little_h:
+            return self.pk_nl_grid / (self.h * self.h * self.h)
+        return self.pk_nl_grid
 
     @property
     def dchi_dz_mpc(self) -> Array:
@@ -467,16 +482,20 @@ class CosmologyGrid:
         - ``use_little_h`` transition (when ``chi_star`` is present and not
           explicitly overridden) -> rescales ``chi_star`` by ``new_h``
           (``False -> True``) or divides by old ``self.h`` (``True -> False``).
+        - ``use_little_h`` transition (when ``pk_nl_grid`` is present and not
+          explicitly overridden) -> rescales ``pk_nl_grid`` by ``new_h**3``
+          (``False -> True``) or divides by old ``self.h**3`` (``True -> False``).
         - ``pk_grid`` -> updates ``pk_cb_grid`` **only** when ``mnu == 0``
           (massless grids); on massive-neutrino grids (``mnu > 0``),
           ``self.pk_cb_grid`` is preserved untouched unless ``pk_cb_grid`` is
           also explicitly passed.
         - ``Om0``, ``Ocb0``, ``Onu0``, ``mean_density0``, ``mean_cb_density0``
           are preserved verbatim unless explicitly overridden.
-        - **Not auto-recomputed:** ``hmf_grid``, ``dlnpk_dlnk``, and
-          ``chi_star`` are preserved verbatim when overriding ``pk_grid``,
+        - **Not auto-recomputed:** ``hmf_grid``, ``dlnpk_dlnk``, ``chi_star``,
+          and ``pk_nl_grid`` are preserved verbatim when overriding ``pk_grid``,
           ``pk_cb_grid``, ``k``, ``Mh``, ``chi``, ``H0``, or ``Om0`` (aside from
-          the ``use_little_h`` unit rescaling of ``chi_star`` noted above).
+          the ``use_little_h`` unit rescalings of ``chi_star`` and
+          ``pk_nl_grid`` noted above).
           Recompute them explicitly (e.g., via
           :func:`~galCIB.halo.tinker08_hmf`) or pass updated arrays alongside
           the override if consistency is required.
@@ -524,6 +543,7 @@ class CosmologyGrid:
             "c_km_s",
             "chi_star",
             "Ok0",
+            "pk_nl_grid",
         }
         unknown = set(kwargs) - allowed
         if unknown:
@@ -586,6 +606,49 @@ class CosmologyGrid:
         else:
             chi_star_val = self.chi_star
 
+        _pk_nl_invalidating = frozenset(
+            {"k", "z", "pk_grid", "pk_cb_grid", "H0", "Om0", "mnu"}
+        )
+        _pk_nl_cosmo = frozenset({"z", "H0", "Om0", "mnu"})
+        if "pk_nl_grid" not in kwargs and self.pk_nl_grid is not None:
+            if eff_use_little_h == self.use_little_h:
+                hit = sorted(_pk_nl_invalidating.intersection(kwargs))
+                if hit:
+                    warnings.warn(
+                        f"Dropping stale pk_nl_grid in CosmologyGrid.with_overrides "
+                        f"because {hit} changed without passing pk_nl_grid.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    pk_nl_val: Array | None = None
+                else:
+                    pk_nl_val = self.pk_nl_grid
+            else:
+                k_shape_chg = (
+                    "k" in kwargs
+                    and jnp.asarray(kwargs["k"]).shape != self.k.shape
+                )
+                pk_shape_chg = (
+                    "pk_grid" in kwargs
+                    and jnp.asarray(kwargs["pk_grid"]).shape != self.pk_grid.shape
+                )
+                hit_cosmo = sorted(_pk_nl_cosmo.intersection(kwargs))
+                if hit_cosmo or k_shape_chg or pk_shape_chg:
+                    warnings.warn(
+                        "Dropping stale pk_nl_grid in CosmologyGrid.with_overrides "
+                        "because cosmology or grid shapes changed without passing pk_nl_grid.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    pk_nl_val = None
+                elif eff_use_little_h:
+                    new_h = jnp.asarray(kwargs.get("H0", self.H0), dtype=jnp.float64) / 100.0
+                    pk_nl_val = self.pk_nl_grid * (new_h * new_h * new_h)
+                else:
+                    pk_nl_val = self.pk_nl_grid / (self.h * self.h * self.h)
+        else:
+            pk_nl_val = self.pk_nl_grid
+
         base: dict[str, Any] = {
             "z": self.z,
             "k": self.k,
@@ -625,6 +688,7 @@ class CosmologyGrid:
             "c_km_s": self.c_km_s,
             "chi_star": chi_star_val,
             "Ok0": self.Ok0,
+            "pk_nl_grid": pk_nl_val,
         }
         base.update(kwargs)
         base["_warn_little_h"] = eff_use_little_h and not self.use_little_h
@@ -676,6 +740,7 @@ class CosmologyGrid:
             c_km_s=float(cosmo.c),
             chi_star=getattr(cosmo, "chi_star", None),
             Ok0=float(getattr(cosmo, "Ok0", 0.0)),
+            pk_nl_grid=getattr(cosmo, "pk_nl_grid", None),
             _warn_little_h=False,
         )
 
@@ -715,6 +780,7 @@ class CosmologyGrid:
         c_km_s: float = _SPEED_OF_LIGHT_KM_S,
         chi_star: Any | None = None,
         Ok0: float = 0.0,
+        pk_nl_grid: Any | None = None,
         _warn_little_h: bool = True,
         _warn_stacklevel: int = 3,
     ) -> "CosmologyGrid":
@@ -1029,6 +1095,20 @@ class CosmologyGrid:
                 message="CosmologyGrid.chi_star must be finite and strictly positive.",
             )
 
+        if pk_nl_grid is None:
+            pk_nl_a: Array | None = None
+        else:
+            pk_nl_a = jnp.asarray(pk_nl_grid, dtype=jnp.float64)
+            if pk_nl_a.shape != (nk, nz):
+                raise ValueError(
+                    f"CosmologyGrid.pk_nl_grid expected shape {(nk, nz)}, got {pk_nl_a.shape}."
+                )
+            _check_concrete_bounds(
+                _try_concrete_np(pk_nl_grid),
+                strict_gt=0.0,
+                message="CosmologyGrid.pk_nl_grid must be finite and strictly positive.",
+            )
+
         if use_h_flag and _warn_little_h:
             _warn_little_h_basis(stacklevel=_warn_stacklevel)
 
@@ -1066,4 +1146,5 @@ class CosmologyGrid:
             c_km_s=c_val,
             chi_star=chi_star_a,
             Ok0=ok0_val,
+            pk_nl_grid=pk_nl_a,
         )

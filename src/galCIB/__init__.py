@@ -36,8 +36,15 @@ from .halo import (
     tinker08_multiplicity,
 )
 from .tracers import (
+    PLANCK_CIB_COLOR_CORRECTIONS,
+    CIBTracer,
+    CMBLensingTracer,
     GalaxySurvey,
+    GalaxyTracer,
     GalaxyWindows,
+    MagnificationTracer,
+    Tracer,
+    TracerHaloKernel,
     cib_geometric_window,
     cib_window,
     cmb_lensing_window,
@@ -47,6 +54,9 @@ from .tracers import (
     mag_s_from_alpha,
     magnification_window,
     normalize_pz,
+    planck_color_corrections,
+    tracer_one_halo_auto_power,
+    tracer_two_halo_integral,
 )
 
 __all__ = [
@@ -93,8 +103,15 @@ __all__ = [
     "evaluate_profile",
     "tinker08_hmf",
     "tinker08_multiplicity",
+    "CIBTracer",
+    "CMBLensingTracer",
     "GalaxySurvey",
+    "GalaxyTracer",
     "GalaxyWindows",
+    "MagnificationTracer",
+    "PLANCK_CIB_COLOR_CORRECTIONS",
+    "Tracer",
+    "TracerHaloKernel",
     "cib_geometric_window",
     "cib_window",
     "cmb_lensing_window",
@@ -104,6 +121,9 @@ __all__ = [
     "mag_s_from_alpha",
     "magnification_window",
     "normalize_pz",
+    "planck_color_corrections",
+    "tracer_one_halo_auto_power",
+    "tracer_two_halo_integral",
 ]
 
 __version__ = "0.1.0"

@@ -243,6 +243,13 @@ class Cosmology:
             to ``1e4 Mpc^-1`` for high-``k`` HMF quadrature (converged to
             ``< 0.015%`` for ``M_h >= 1e9 Msun``; pass ``camb_kmax=150.0``
             for sub-percent HMF accuracy down to ``1e7 Msun``).
+        compute_pk_nl: If ``True`` (default), also evaluate the nonlinear
+            total-matter power spectrum ``P_mm^nl(k, z)`` via CAMB
+            Halofit/HMCode on a cloned ``pars``/``results`` pair (leaving
+            ``self.camb_params`` and ``self.camb_results`` untouched) and store
+            it on ``self.pk_nl_grid``. Pass ``False`` for fast linear-only runs.
+        halofit_version: CAMB nonlinear prescription name (validated against
+            ``camb.nonlinear.halofit_version_names``; default ``"mead2020"``).
 
     Notes:
         For linear power spectra, CAMB is evaluated in a single pass with
@@ -274,6 +281,8 @@ class Cosmology:
         hmf_delta_wrt: str = "mean",
         hmf_use_cb: bool = True,
         camb_kmax: float | None = None,
+        compute_pk_nl: bool = True,
+        halofit_version: str = "mead2020",
     ) -> None:
         if preset is not None and astropy_cosmo is not None:
             raise ValueError(
@@ -412,7 +421,22 @@ class Cosmology:
         else:
             self._custom_hmf_grid = None
 
+        if not isinstance(compute_pk_nl, bool):
+            raise TypeError(
+                f"compute_pk_nl must be a bool (True or False), got {compute_pk_nl!r}."
+            )
+        valid_hf = camb.nonlinear.halofit_version_names
+        if not isinstance(halofit_version, str) or halofit_version not in valid_hf:
+            raise ValueError(
+                f"Unknown halofit_version {halofit_version!r}. "
+                f"Available versions: {sorted(valid_hf)}."
+            )
+        self.halofit_version: str = halofit_version
+        self.pk_nl_grid: np.ndarray | None = None
+
         self._load_camb(camb_kmax=camb_kmax)
+        if compute_pk_nl:
+            self.compute_pk_nl(halofit_version=halofit_version)
 
         if self.use_little_h:
             from .grid import _warn_little_h_basis
@@ -758,9 +782,72 @@ class Cosmology:
             return hmf_phys / (self.h**3)
         return hmf_phys
 
+    def compute_pk_nl(
+        self,
+        *,
+        halofit_version: str | None = None,
+    ) -> np.ndarray:
+        """Compute nonlinear total-matter ``P_mm^nl(k, z)`` via CAMB Halofit/HMCode.
+
+        Clones ``self.camb_params`` and runs a fresh ``camb.get_results`` call
+        with exact ``self.As`` so ``self.camb_params`` and ``self.camb_results``
+        (linear unscaled reference) remain completely unmodified.
+
+        Args:
+            halofit_version: Optional override for CAMB nonlinear prescription
+                name (defaults to ``self.halofit_version``).
+
+        Returns:
+            2D ``float64`` array ``P_mm^nl(k, z)`` of shape ``(Nk, Nz)`` in
+            ``cMpc^3`` (``use_little_h=False``) or ``(cMpc / h)^3``
+            (``use_little_h=True``).
+
+        Raises:
+            ValueError: If ``halofit_version`` is not a recognized CAMB name.
+        """
+        version = self.halofit_version if halofit_version is None else halofit_version
+        valid_hf = camb.nonlinear.halofit_version_names
+        if not isinstance(version, str) or version not in valid_hf:
+            raise ValueError(
+                f"Unknown halofit_version {version!r}. "
+                f"Available versions: {sorted(valid_hf)}."
+            )
+
+        k_phys = self.k * self.h if self.use_little_h else self.k
+        extrap_kmax = max(1.0e4, float(k_phys.max()) * 2.0)
+
+        pars_nl = self.camb_params.copy()
+        pars_nl.InitPower.set_params(As=self.As, ns=self.ns)
+        pars_nl.NonLinear = camb.model.NonLinear_pk
+        pars_nl.NonLinearModel.set_params(halofit_version=version)
+        results_nl = camb.get_results(pars_nl)
+
+        pk_nl_interp = results_nl.get_matter_power_interpolator(
+            nonlinear=True,
+            hubble_units=False,
+            k_hunit=False,
+            var1="delta_tot",
+            var2="delta_tot",
+            extrap_kmax=extrap_kmax,
+            return_z_k=False,
+        )
+        pk_nl_phys = _eval_pk_with_low_k_extrap(
+            pk_nl_interp, self.z, k_phys, 1.0, self.ns
+        )
+        if self.use_little_h:
+            self.pk_nl_grid = pk_nl_phys * (self.h**3)
+        else:
+            self.pk_nl_grid = pk_nl_phys
+        self.halofit_version = version
+        return self.pk_nl_grid
+
     def get_pk_grid(self) -> np.ndarray:
         """Return the precomputed total-matter ``P_mm(k, z)`` grid."""
         return self.pk_grid
+
+    def get_pk_nl_grid(self) -> np.ndarray | None:
+        """Return the precomputed nonlinear total-matter ``P_mm^nl(k, z)`` grid, or ``None``."""
+        return self.pk_nl_grid
 
     def get_pk_cb_grid(self) -> np.ndarray:
         """Return the precomputed CDM+baryon ``P_cb(k, z)`` grid."""
@@ -797,21 +884,24 @@ class Cosmology:
         return CosmologyGrid.from_cosmology(self)
 
     def save_grids(self, filename: str) -> None:
-        """Save precomputed ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` grids to an ``.npz`` archive."""
-        np.savez(
-            filename,
-            pk=self.pk_grid,
-            pk_cb=self.pk_cb_grid,
-            dlnpk_dlnk=self.dlnpk_dlnk,
-            z=self.z,
-            k=self.k,
-            hmf=self.hmf_grid,
-            Mh=self.Mh,
-        )
+        """Save precomputed ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` (and optional ``pk_nl``) grids to an ``.npz`` archive."""
+        payload: dict[str, Any] = {
+            "pk": self.pk_grid,
+            "pk_cb": self.pk_cb_grid,
+            "dlnpk_dlnk": self.dlnpk_dlnk,
+            "z": self.z,
+            "k": self.k,
+            "hmf": self.hmf_grid,
+            "Mh": self.Mh,
+        }
+        if self.pk_nl_grid is not None:
+            payload["pk_nl"] = self.pk_nl_grid
+            payload["halofit_version"] = np.asarray(self.halofit_version)
+        np.savez(filename, **payload)
 
     @classmethod
     def load_grids(cls, filename: str) -> "Cosmology":
-        """Load saved ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` arrays from an ``.npz`` archive.
+        """Load saved ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` (and optional ``pk_nl``) arrays from an ``.npz`` archive.
 
         Returns a lightweight partial instance holding only the saved grid arrays
         (not background quantities such as ``chi`` or ``Hz``; ``to_jax_grid()``
@@ -825,6 +915,12 @@ class Cosmology:
             )
             if "dlnpk_dlnk" in data:
                 instance.dlnpk_dlnk = data["dlnpk_dlnk"].copy()
+            instance.pk_nl_grid = (
+                data["pk_nl"].copy() if "pk_nl" in data else None
+            )
+            instance.halofit_version = (
+                str(data["halofit_version"]) if "halofit_version" in data else "mead2020"
+            )
             instance.z = data["z"].copy()
             instance.k = data["k"].copy()
             instance.hmf_grid = data["hmf"].copy()

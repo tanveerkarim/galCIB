@@ -103,13 +103,13 @@ def test_chi_star_contract_and_transitions(
 ) -> None:
     g0 = CosmologyGrid.from_arrays(**_gkw(synthetic_grid, chi_star=None))
     ch0, aux0 = g0.tree_flatten()
-    assert g0.chi_star is None and g0.chi_star_mpc is None and len(ch0) == 30 and ch0[29] is None and len(jax.tree_util.tree_leaves(g0)) == 29
+    assert g0.chi_star is None and g0.chi_star_mpc is None and len(ch0) == 31 and ch0[29] is None and ch0[30] is None and len(jax.tree_util.tree_leaves(g0)) == 29
     assert CosmologyGrid.tree_unflatten(aux0, ch0).chi_star is None
 
     cs = 13870.5
     g1 = CosmologyGrid.from_arrays(**_gkw(synthetic_grid, chi_star=cs))
     ch1, aux1 = g1.tree_flatten()
-    assert len(ch1) == 30 and len(jax.tree_util.tree_leaves(g1)) == 30
+    assert len(ch1) == 31 and len(jax.tree_util.tree_leaves(g1)) == 30
     _f64(g1.chi_star, ()), _f64(g1.chi_star_mpc, ())
     _ac(float(g1.chi_star_mpc), cs, rtol=0.0, atol=0.0)
     _ac(float(CosmologyGrid.tree_unflatten(aux1, ch1).chi_star), cs, rtol=0.0)
@@ -391,9 +391,9 @@ def test_pytree_jit_vmap_eval_shape_survey_and_windows(synthetic_grid: Cosmology
         if w.Wmu is not None:
             _ac(wt.Wmu, 2.0 * w.Wmu, rtol=1e-13)
 
-    gs, ws, ss = tuple(object() for _ in range(30)), tuple(object() for _ in range(2)), tuple(object() for _ in range(4))
+    gs, ws, ss = tuple(object() for _ in range(31)), tuple(object() for _ in range(2)), tuple(object() for _ in range(4))
     gu, wu, su = CosmologyGrid.tree_unflatten((True, 299792.458, 0.01), gs), GalaxyWindows.tree_unflatten((True,), ws), GalaxySurvey.tree_unflatten(("sentinel",), ss)  # type: ignore[arg-type]
-    assert gu.use_little_h is True and gu.c_km_s == 299792.458 and gu.Ok0 == 0.01 and gu.z is gs[0] and gu.chi_star is gs[29]
+    assert gu.use_little_h is True and gu.c_km_s == 299792.458 and gu.Ok0 == 0.01 and gu.z is gs[0] and gu.chi_star is gs[29] and gu.pk_nl_grid is gs[30]
     assert wu.use_little_h is True and wu.Wg is ws[0] and wu.Wmu is ws[1]
     assert su.name == "sentinel" and (su.pz, su.mag_alpha, su.dndz_per_deg2, su.Ntot_deg2) == ss
 

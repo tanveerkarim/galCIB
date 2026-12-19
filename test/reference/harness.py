@@ -128,7 +128,14 @@ def build_cosmology(z, k, pk_ref=None, mass=MASS):
     """
     from galCIB import Cosmology
 
-    cos = Cosmology(z, k, mass, preset="planck18_massless", use_little_h=False)
+    cos = Cosmology(
+        z,
+        k,
+        mass,
+        preset="planck18_massless",
+        use_little_h=False,
+        compute_pk_nl=False,
+    )
     if pk_ref is not None:
         assert pk_ref.shape == cos.pk_grid.shape, (pk_ref.shape, cos.pk_grid.shape)
         cos.pk_grid = pk_ref

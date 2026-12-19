@@ -143,3 +143,25 @@ All four CIB legacy discrepancies (§3.2 items #1–#4) are resolved in pure JAX
    - Pure-JAX `eta_m21` deliberately rejects $\sigma_M(z) \le 0$ (`ValueError` on concrete input, `NaN` under `jax.jit`; likewise for prior-box draws violating $\sigma_{\rm high}(z_{\min}) > 0$). Physical Limber grids ($z \ge 0.01$) are unaffected; downstream likelihoods/HMC must map `NaN` to $-\infty$ log-likelihood or enforce $\sigma_{\rm high}(z_{\min}) > 0$.
 2. **`theory.md:109` $M_h$ vs. $M_{hc}$ in subhalo $\mathrm{SFR}_I$ (`sfr.py`):**
    - `theory.md:109` writes $(m/M_h)\,\mathrm{SFR}(M_h)$, whereas pure-JAX `evaluate_sfr` evaluates $(m/M_{hc})\,\mathrm{SFR}(M_{hc})$ with $M_{hc} = (1 - f_{\rm sub}) M_h$ and TW10 SHMF evaluated at $m/M_h$, matching legacy `src/galCIB/cib/cibmodel.py:54-63,147` and `DopplerCIB` (alongside Fakhouri+2010 `(1 + 1.11 z)` vs. `theory.md:100` `1.1`).
+
+---
+
+## 5. Pure-JAX Generalized `Tracer` Abstraction (`galCIB.tracers` — Milestone 4, Unit 2)
+
+**Status:** Implemented on `feat/m4-jax-tracers` (pending Tanveer sign-off + Option-B pass).
+
+1. **Future-version note — ELG–CIB central/satellite cross-conformity:**
+   - In Milestone 4 Unit 2, galaxy × CIB 1-halo cross-spectra treat galaxy occupation and CIB halo emissivity as conditionally independent given $M_h$: $(N_c + N_s u_g)(dj_{\nu,c} + dj_{\nu,s} u_I)$, where $N_s$ already encodes galaxy-side `strict_conformity`.
+   - Future versions may model explicit central/satellite cross-conformity between DESI ELGs and CIB-emitting galaxies (e.g., correlating whether an ELG central/satellite shares the same star-forming subhalo or host central as the IR emission).
+2. **Total-matter lensing & massive-neutrino cross-spectrum conventions (Tanveer-approved):**
+   - Purely linear $P_{mm}$ is intentionally excluded from `MagnificationTracer` and `CMBLensingTracer`. Default is **`matter_model="halofit"`** (CAMB Halofit/HMCode `pk_nl_grid`, `halofit_version="mead2020"`, `Cosmology(compute_pk_nl=True)` by default; pass `compute_pk_nl=False` for fast linear-only runs). **`matter_model="halo_model"`** remains available as an opt-in ($U_m = (M_h/\bar{\rho}_{m,0})\,u_{\rm NFW}$ with the Cacciato+2012 / van den Bosch+2013 / Asgari+2023 Eq. 13 unresolved low-mass 2-halo bias counterterm $A(z) = 1 - \int \mathrm{HMF}(M_h/\bar{\rho}_{m,0}) b_h\,d\log_{10}M_h$, preserving exact Massara+2014 $(1-f_\nu)^2$ suppression in $P_{mm}^{1h}$).
+   - **Unit 3 (`powerspectra`) 2-halo linear $P(k, z)$ pairing under massive neutrinos ($\sum m_\nu > 0$):**
+     - `use_cb=True × use_cb=True` ($gg, gI, II$) $\to P_{cb}^{\rm lin}$
+     - `use_cb=False × use_cb=False` ($\mu\mu, \kappa\kappa, \mu\kappa$) $\to P_{mm}^{\rm lin}$ (or `pk_nl` under `halofit`)
+     - `use_cb=True × use_cb=False` ($g\mu, I\mu, g\kappa, I\kappa$) under `matter_model="halo_model"` $\to \sqrt{P_{cb}^{\rm lin}\,P_{mm}^{\rm lin}}$ (matches exact $P_{cb,m} \approx (1 - f_\nu) P_{cb}$ to `< 0.01%` and preserves exact Cauchy–Schwarz).
+   - **Unit 3 `halofit` (`nonlinear_field`) cross-spectrum recipe (Tanveer Option `(ii-clean)` — Claude Round 1 `F1`):**
+     - `halofit × halofit` ($\mu\mu, \kappa\kappa, \mu\kappa$) $\to P_{mm}^{\rm nl}(k, z)$ (CAMB `mead2020`).
+     - `discrete × halofit` ($g\mu, I\mu, g\kappa, I\kappa$) $\to P_{Xm}(k, z) = b_{\rm eff}^X(z)\,\sqrt{P_{cb}^{\rm lin}/P_{mm}^{\rm lin}}\,P_{mm}^{\rm nl}(k, z)$ with **no separate 1-halo term** (avoids double-counting the 1h/nonlinear boost and avoids mixing HMCode2020 and halo-model DM; users needing full 1h+2h $C_{I\kappa}$/$C_{g\kappa}$ use `matter_model="halo_model"`).
+     - Unit 2's `tracer_two_halo_integral` and `tracer_one_halo_auto_power` raise `ValueError` on `kind == "nonlinear_field"` so no caller can silently consume neutral elements.
+3. **CIB color-correction default (Tanveer Option `(A)` — Claude Round 1 `F8`):**
+   - `CIBTracer(..., color_correction=None)` remains opt-in (safe for non-Planck bands and unshifted legacy parity); pass `color_correction="planck"` (or explicit positive factors) to activate Planck HFI color corrections together with `color_correct_shot_noise=True`.
