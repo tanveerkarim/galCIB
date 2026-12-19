@@ -143,3 +143,16 @@ All four CIB legacy discrepancies (§3.2 items #1–#4) are resolved in pure JAX
    - Pure-JAX `eta_m21` deliberately rejects $\sigma_M(z) \le 0$ (`ValueError` on concrete input, `NaN` under `jax.jit`; likewise for prior-box draws violating $\sigma_{\rm high}(z_{\min}) > 0$). Physical Limber grids ($z \ge 0.01$) are unaffected; downstream likelihoods/HMC must map `NaN` to $-\infty$ log-likelihood or enforce $\sigma_{\rm high}(z_{\min}) > 0$.
 2. **`theory.md:109` $M_h$ vs. $M_{hc}$ in subhalo $\mathrm{SFR}_I$ (`sfr.py`):**
    - `theory.md:109` writes $(m/M_h)\,\mathrm{SFR}(M_h)$, whereas pure-JAX `evaluate_sfr` evaluates $(m/M_{hc})\,\mathrm{SFR}(M_{hc})$ with $M_{hc} = (1 - f_{\rm sub}) M_h$ and TW10 SHMF evaluated at $m/M_h$, matching legacy `src/galCIB/cib/cibmodel.py:54-63,147` and `DopplerCIB` (alongside Fakhouri+2010 `(1 + 1.11 z)` vs. `theory.md:100` `1.1`).
+
+---
+
+## 5. Pure-JAX Generalized `Tracer` Abstraction (`galCIB.tracers` — Milestone 4, Unit 2)
+
+**Status:** Implemented on `feat/m4-jax-tracers` (pending Tanveer sign-off + Option-B pass).
+
+1. **Future-version note — ELG–CIB central/satellite cross-conformity:**
+   - In Milestone 4 Unit 2, galaxy × CIB 1-halo cross-spectra treat galaxy occupation and CIB halo emissivity as conditionally independent given $M_h$: $(N_c + N_s u_g)(dj_{\nu,c} + dj_{\nu,s} u_I)$, where $N_s$ already encodes galaxy-side `strict_conformity`.
+   - Future versions may model explicit central/satellite cross-conformity between DESI ELGs and CIB-emitting galaxies (e.g., correlating whether an ELG central/satellite shares the same star-forming subhalo or host central as the IR emission).
+2. **Total-matter lensing convention:**
+   - Purely linear $P_{mm}$ is intentionally excluded from `MagnificationTracer` and `CMBLensingTracer`. Supported modes are `matter_model="halo_model"` (default: $U_m = (M_h/\bar{\rho}_{m,0})\,u_{\rm NFW}$ with the Cacciato+2012 / van den Bosch+2013 / Asgari+2023 Eq. 13 unresolved low-mass 2-halo bias counterterm $A(z) = 1 - \int \mathrm{HMF}(M_h/\bar{\rho}_{m,0}) b_h\,d\log_{10}M_h$, preserving exact Massara+2014 $(1-f_\nu)^2$ suppression in $P_{mm}^{1h}$) and `matter_model="halofit"` (CAMB Halofit/HMCode `pk_nl_grid`, default `halofit_version="mead2020"`).
+   - *Open decisions to confirm before Unit 3 (`powerspectra`):* (a) cross-spectrum linear $P(k, z)$ pairing under massive neutrinos ($P_{mm}^{\rm lin}$ vs $P_{cb}^{\rm lin}$ vs $\sqrt{P_{cb} P_{mm}}$, ~`0.45%` effect at $\sum m_\nu = 0.06\,\mathrm{eV}$); (b) whether `matter_model="halofit"` (`mead2020`) should be recommended over bare `halo_model` (`200m`/`200c`, undamped low-$k$ 1h floor) for precision lensing/magnification fits.
