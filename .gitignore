@@ -11,3 +11,11 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 *~
+
+# Local agent customizations and scratch review boards
+.agents/
+.claude/
+.agent-board/
+CLAUDE.md
+GEMINI.md
+TODO.md
