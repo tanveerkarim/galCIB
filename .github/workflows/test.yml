@@ -16,11 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version:
-          - "3.10"
-          - "3.11"
-          - "3.12"
-          - "3.13"
+        python-version: ${{ github.event_name == 'push' && fromJSON('["3.10", "3.11", "3.12", "3.13"]') || fromJSON('["3.10", "3.13"]') }}
 
     steps:
     - uses: actions/checkout@v5
@@ -30,11 +26,19 @@ jobs:
       with:
         version: ${{ env.UV_VERSION }}
         python-version: ${{ matrix.python-version }}
+        enable-cache: true
 
     - name: Install the project
       run: uv sync --locked
 
     - name: Build
-      run: uv run pytest
+      env:
+        JAX_PLATFORMS: cpu
+        OMP_NUM_THREADS: "1"
+        OPENBLAS_NUM_THREADS: "1"
+        MKL_NUM_THREADS: "1"
+        NUMBA_NUM_THREADS: "1"
+        XLA_FLAGS: "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+      run: uv run pytest -q
 
 
