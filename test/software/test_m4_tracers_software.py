@@ -139,9 +139,9 @@ def test_cosmology_pk_nl_and_immutability() -> None:
     zs, ks, mh = np.linspace(0.1, 1.5, 5), np.logspace(-2, 0.5, 8), np.logspace(11, 14, 6)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        c_lin = Cosmology(zs, ks, mh, use_little_h=False, camb_kmax=5.0)
-        c_nl_init = Cosmology(zs, ks, mh, use_little_h=False, camb_kmax=5.0, compute_pk_nl=True)
-        c_nl_h = Cosmology(zs, ks / c_lin.h, mh * c_lin.h, use_little_h=True, camb_kmax=5.0, compute_pk_nl=True)
+        c_lin = Cosmology(zs, ks, mh, use_little_h=False, camb_kmax=5.0, compute_pk_nl=False)
+        c_nl_init = Cosmology(zs, ks, mh, use_little_h=False, camb_kmax=5.0)
+        c_nl_h = Cosmology(zs, ks / c_lin.h, mh * c_lin.h, use_little_h=True, camb_kmax=5.0)
     assert c_lin.pk_nl_grid is None and c_lin.get_pk_nl_grid() is None and c_lin.halofit_version == "mead2020"
     res_ref, pars_ref, scale_ref = c_lin.camb_results, c_lin.camb_params, c_lin.camb_pk_scale
     pk_lin_ref, nl_mode_ref = c_lin.pk_grid.copy(), c_lin.camb_params.NonLinear
@@ -250,7 +250,7 @@ def test_galaxy_tracer_contracts_and_normalization(lens_grid: CosmologyGrid, hal
     assert isinstance(tr_mod, Tracer) and tr_mod.use_cb is st.use_cb and tr_mod.shot_noise is not None
     assert tr_mod.shot_noise.shape == () and tr_mod.shot_noise.dtype == _F64
     mu_tr = tr.magnification_tracer(g, structure=st)
-    assert isinstance(mu_tr, MagnificationTracer) and mu_tr.name == f"{tr.name}_mu"
+    assert isinstance(mu_tr, MagnificationTracer) and mu_tr.name == f"{tr.name}_mu" and mu_tr.matter_model == "halofit"
     _eq(mu_tr.W_mu, tr.W_mu)
     tr_nomag = GalaxyTracer.from_occupation(g, surv_nomag, occ_s, u)
     assert not tr_nomag.has_magnification
@@ -334,6 +334,9 @@ def test_lensing_tracers_contracts_and_builders(lens_grid: CosmologyGrid, halo_s
     g, st = lens_grid, halo_struct
     surv, surv_nomag = _make_survey(g), _make_survey(g, with_alpha=False)
     w = jnp.linspace(0.0, 1e-4, g.Nz, dtype=_F64)
+    m_hf_def = MagnificationTracer.from_survey(g, surv)
+    k_hf_def = CMBLensingTracer.from_grid(g)
+    assert m_hf_def.matter_model == "halofit" and k_hf_def.matter_model == "halofit"
     m_hm = MagnificationTracer.from_window(g, w, structure=st, matter_model="halo_model")
     m_hf = MagnificationTracer.from_survey(g, surv, matter_model="halofit")
     m_ovr = MagnificationTracer.from_survey(g, surv_nomag, mag_s=0.8, matter_model="halofit")
@@ -356,7 +359,7 @@ def test_lensing_tracers_and_contractions_errors(
 ) -> None:
     g, st, w = lens_grid, halo_struct, jnp.ones(lens_grid.Nz, dtype=_F64)
     _raises(TypeError, [
-        (lambda: MagnificationTracer.from_window(g, w, structure="bad"), r"HaloStructure"),  # type: ignore[arg-type]
+        (lambda: MagnificationTracer.from_window(g, w, structure="bad", matter_model="halo_model"), r"HaloStructure"),  # type: ignore[arg-type]
         (lambda: MagnificationTracer.from_survey(g, "bad", structure=st), r"GalaxySurvey"),  # type: ignore[arg-type]
     ])
     _raises(ValueError, [
@@ -365,7 +368,7 @@ def test_lensing_tracers_and_contractions_errors(
         (lambda: MagnificationTracer.from_window(g, w, structure=st, matter_model="unknown"), r"matter_model must be one of"),
         (lambda: MagnificationTracer.from_window(synthetic_grid, w, matter_model="halofit"), r"pk_nl_grid"),
         (lambda: MagnificationTracer.from_window(g, w, matter_model="halo_model"), r"requires a HaloStructure"),
-        (lambda: MagnificationTracer.from_window(g, w, structure=st, u_m=jnp.ones((2, 2, 2))), r"u_m must have shape"),
+        (lambda: MagnificationTracer.from_window(g, w, structure=st, matter_model="halo_model", u_m=jnp.ones((2, 2, 2))), r"u_m must have shape"),
         (lambda: MagnificationTracer.from_window(g, w, matter_model="halofit", pk_nl=jnp.ones((2, 2))), r"pk_nl must have shape"),
         (lambda: MagnificationTracer.from_window(g, w, matter_model="halofit", pk_nl=jnp.zeros_like(g.pk_nl_grid)), r"strictly positive"),
         (lambda: MagnificationTracer.from_survey(g, _make_survey(g, with_alpha=False), structure=st), r"no mag_alpha"),

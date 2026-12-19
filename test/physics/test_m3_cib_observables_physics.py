@@ -225,7 +225,7 @@ def test_physical_benchmarks_invariants_and_band_dependence(camb_grid_mnu, m21_p
     assert 0.05 < i_hfi[0] < 0.25 and 0.15 < i_hfi[1] < 0.60 and 0.35 < i_hfi[2] < 1.20
 
     # Independent k -> 0 2-halo P_II^{2h}(k) limit check using NFW profile (b_eff = I_II^{2h}(k->0) / jbar)
-    g_low = camb_grid_mnu.with_overrides(k=jnp.asarray([1e-4, 1e-3], dtype=jnp.float64), pk_grid=jnp.ones((2, camb_grid_mnu.Nz)), pk_cb_grid=jnp.ones((2, camb_grid_mnu.Nz)), dlnpk_dlnk=jnp.zeros((2, camb_grid_mnu.Nz)))
+    g_low = camb_grid_mnu.with_overrides(k=jnp.asarray([1e-4, 1e-3], dtype=jnp.float64), pk_grid=jnp.ones((2, camb_grid_mnu.Nz)), pk_cb_grid=jnp.ones((2, camb_grid_mnu.Nz)), dlnpk_dlnk=jnp.zeros((2, camb_grid_mnu.Nz)), pk_nl_grid=None)
     u_low = nfw_profile(g_low, st)[0]
     p_ii_2h = simpson(
         np.asarray(camb_grid_mnu.hmf_grid[None] * st.b_h[None] * u_low[None] * em_m21.dj_tot),

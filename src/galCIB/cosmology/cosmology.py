@@ -243,11 +243,11 @@ class Cosmology:
             to ``1e4 Mpc^-1`` for high-``k`` HMF quadrature (converged to
             ``< 0.015%`` for ``M_h >= 1e9 Msun``; pass ``camb_kmax=150.0``
             for sub-percent HMF accuracy down to ``1e7 Msun``).
-        compute_pk_nl: If ``True``, also evaluate the nonlinear total-matter
-            power spectrum ``P_mm^nl(k, z)`` via CAMB Halofit/HMCode on a cloned
-            ``pars``/``results`` pair (leaving ``self.camb_params`` and
-            ``self.camb_results`` untouched) and store it on
-            ``self.pk_nl_grid``. Default ``False``.
+        compute_pk_nl: If ``True`` (default), also evaluate the nonlinear
+            total-matter power spectrum ``P_mm^nl(k, z)`` via CAMB
+            Halofit/HMCode on a cloned ``pars``/``results`` pair (leaving
+            ``self.camb_params`` and ``self.camb_results`` untouched) and store
+            it on ``self.pk_nl_grid``. Pass ``False`` for fast linear-only runs.
         halofit_version: CAMB nonlinear prescription name (validated against
             ``camb.nonlinear.halofit_version_names``; default ``"mead2020"``).
 
@@ -281,7 +281,7 @@ class Cosmology:
         hmf_delta_wrt: str = "mean",
         hmf_use_cb: bool = True,
         camb_kmax: float | None = None,
-        compute_pk_nl: bool = False,
+        compute_pk_nl: bool = True,
         halofit_version: str = "mead2020",
     ) -> None:
         if preset is not None and astropy_cosmo is not None:

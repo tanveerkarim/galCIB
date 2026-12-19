@@ -15,13 +15,15 @@ Implements four immutable JAX pytree tracers conforming to
   matrix.
 - :class:`MagnificationTracer` & :class:`CMBLensingTracer`: total-matter
   (``use_cb=False``) lensing tracers supporting either:
-  - ``matter_model="halo_model"`` *(default)*: continuous halo-model matter
+  - ``matter_model="halofit"`` *(default)*: nonlinear total-matter
+    ``P_mm^nl(k, z)`` from CAMB Halofit/HMCode (``grid.pk_nl_grid``, computed by
+    default via ``Cosmology(compute_pk_nl=True)``, or explicit ``pk_nl``
+    override).
+  - ``matter_model="halo_model"`` *(opt-in)*: continuous halo-model matter
     profile ``U_m = (M_h / rho_m,0) * u_NFW`` with unresolved low-mass bias
     counterterm ``A(z) = 1 - int HMF (M_h / rho_m,0) b_h dlog10Mh`` (exact
     ``I_m(k -> 0) = 1``, exact Massara+2014 ``(1 - f_nu)^2`` neutrino scaling,
     and 1h + 2h auto/cross clustering).
-  - ``matter_model="halofit"``: nonlinear total-matter ``P_mm^nl(k, z)`` from
-    CAMB Halofit/HMCode (``grid.pk_nl_grid`` or explicit ``pk_nl`` override).
   Purely linear ``P_mm`` is intentionally omitted.
 
 Note on future-version ELG-CIB cross-conformity:
@@ -554,7 +556,7 @@ class GalaxyTracer:
         grid: CosmologyGrid,
         *,
         structure: HaloStructure | None = None,
-        matter_model: str = "halo_model",
+        matter_model: str = "halofit",
         u_m: ArrayLike | None = None,
         pk_nl: ArrayLike | None = None,
         name: str | None = None,
@@ -781,7 +783,7 @@ class MagnificationTracer:
 
     W_mu: Array
     halo_kernel: TracerHaloKernel
-    matter_model: str = "halo_model"
+    matter_model: str = "halofit"
     use_cb: bool = False
     use_little_h: bool = False
     name: str = "magnification"
@@ -850,7 +852,7 @@ class MagnificationTracer:
         W_mu: ArrayLike,
         *,
         structure: HaloStructure | None = None,
-        matter_model: str = "halo_model",
+        matter_model: str = "halofit",
         u_m: ArrayLike | None = None,
         pk_nl: ArrayLike | None = None,
         name: str = "magnification",
@@ -881,7 +883,7 @@ class MagnificationTracer:
         mag_alpha: ArrayLike | None = None,
         mag_s: ArrayLike | None = None,
         normalize: bool = False,
-        matter_model: str = "halo_model",
+        matter_model: str = "halofit",
         u_m: ArrayLike | None = None,
         pk_nl: ArrayLike | None = None,
         name: str | None = None,
@@ -919,7 +921,7 @@ class CMBLensingTracer:
 
     W_kappa: Array
     halo_kernel: TracerHaloKernel
-    matter_model: str = "halo_model"
+    matter_model: str = "halofit"
     use_cb: bool = False
     use_little_h: bool = False
     name: str = "cmb_lensing"
@@ -988,7 +990,7 @@ class CMBLensingTracer:
         *,
         structure: HaloStructure | None = None,
         chi_star: ArrayLike | None = None,
-        matter_model: str = "halo_model",
+        matter_model: str = "halofit",
         u_m: ArrayLike | None = None,
         pk_nl: ArrayLike | None = None,
         name: str = "cmb_lensing",

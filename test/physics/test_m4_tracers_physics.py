@@ -92,7 +92,7 @@ def test_k_to_zero_u1_and_finite_kmin_bias_limits(camb_grid_mnu, planck_bandpass
     st = _struct_jit(camb_grid_mnu)
     ones_kz = jnp.ones((3, camb_grid_mnu.Nz), dtype=jnp.float64)
     g0 = camb_grid_mnu.with_overrides(
-        k=jnp.array([1e-12, 1e-3, 1.0]), pk_grid=ones_kz, pk_cb_grid=ones_kz, dlnpk_dlnk=jnp.zeros_like(ones_kz)
+        k=jnp.array([1e-12, 1e-3, 1.0]), pk_grid=ones_kz, pk_cb_grid=ones_kz, dlnpk_dlnk=jnp.zeros_like(ones_kz), pk_nl_grid=None
     )
     u0 = _nfw_jit(g0, st)
     npt.assert_allclose(np.asarray(u0[0]), 1.0, rtol=1e-13, atol=1e-13, err_msg="u_NFW(k=1e-12) != 1")
@@ -205,8 +205,8 @@ def test_total_matter_lensing_massara14_nu_scaling(camb_grid_mnu, camb_nl_pair):
     for f_nu, rho_tot in ((float(camb_grid_mnu.Onu0 / camb_grid_mnu.Om0), camb_grid_mnu.mean_density0), (0.05, camb_grid_mnu.mean_cb_density0 / 0.95)):
         g_cb = camb_grid_mnu.with_overrides(mean_density0=camb_grid_mnu.mean_cb_density0)
         g_tot = camb_grid_mnu.with_overrides(mean_density0=rho_tot)
-        r = np.asarray(_p1h_jit(g_tot, MagnificationTracer.from_window(g_tot, mag.W_mu, structure=st_mnu, u_m=u_mnu))) / np.asarray(
-            _p1h_jit(g_cb, MagnificationTracer.from_window(g_cb, mag.W_mu, structure=st_mnu, u_m=u_mnu))
+        r = np.asarray(_p1h_jit(g_tot, MagnificationTracer.from_window(g_tot, mag.W_mu, structure=st_mnu, matter_model="halo_model", u_m=u_mnu))) / np.asarray(
+            _p1h_jit(g_cb, MagnificationTracer.from_window(g_cb, mag.W_mu, structure=st_mnu, matter_model="halo_model", u_m=u_mnu))
         )
         npt.assert_allclose(r, (1.0 - f_nu) ** 2, rtol=1e-13, atol=0.0)
 
@@ -216,8 +216,8 @@ def test_total_matter_lensing_massara14_nu_scaling(camb_grid_mnu, camb_nl_pair):
         warnings.filterwarnings("ignore", category=UserWarning, message=r"Massive neutrinos")
         g_0 = Cosmology(_Z_NL, _K_NL, _MH_NL, As=as_val, mnu=0.0, n_massive_neutrinos=0).to_jax_grid()
     st_n, st_0 = _struct_jit(g_nl), _struct_jit(g_0)
-    p_n = np.asarray(_p1h_jit(g_nl, MagnificationTracer.from_window(g_nl, jnp.ones(g_nl.Nz), structure=st_n)))[0, 0]
-    p_0 = np.asarray(_p1h_jit(g_0, MagnificationTracer.from_window(g_0, jnp.ones(g_0.Nz), structure=st_0)))[0, 0]
+    p_n = np.asarray(_p1h_jit(g_nl, MagnificationTracer.from_window(g_nl, jnp.ones(g_nl.Nz), structure=st_n, matter_model="halo_model")))[0, 0]
+    p_0 = np.asarray(_p1h_jit(g_0, MagnificationTracer.from_window(g_0, jnp.ones(g_0.Nz), structure=st_0, matter_model="halo_model")))[0, 0]
     assert np.median(p_n / p_0) < 0.99, f"Expected fixed-As massive-nu suppression, got {np.median(p_n / p_0):.4f}"
 
 
@@ -263,8 +263,8 @@ def test_little_h_invariance_pk_nl_tracers_and_limber(camb_nl_pair, planck_bandp
     pairs = (
         ("gal", GalaxyTracer.from_model(g_p, st_p, s_p, hod="DESI-ELG", hod_params=ep, profile=u_p), GalaxyTracer.from_model(g_h, st_h, s_h, hod="DESI-ELG", hod_params=eh, profile=u_h)),
         ("cib", CIBTracer.from_model(g_p, st_p, planck_bandpasses_512, sfr_params=sp, profile=u_p), CIBTracer.from_model(g_h, st_h, planck_bandpasses_512, sfr_params=sh, profile=u_h)),
-        ("mag_hm", MagnificationTracer.from_survey(g_p, s_p, structure=st_p, u_m=u_p), MagnificationTracer.from_survey(g_h, s_h, structure=st_h, u_m=u_h)),
-        ("cmb_hm", CMBLensingTracer.from_grid(g_p, structure=st_p, u_m=u_p), CMBLensingTracer.from_grid(g_h, structure=st_h, u_m=u_h)),
+        ("mag_hm", MagnificationTracer.from_survey(g_p, s_p, structure=st_p, matter_model="halo_model", u_m=u_p), MagnificationTracer.from_survey(g_h, s_h, structure=st_h, matter_model="halo_model", u_m=u_h)),
+        ("cmb_hm", CMBLensingTracer.from_grid(g_p, structure=st_p, matter_model="halo_model", u_m=u_p), CMBLensingTracer.from_grid(g_h, structure=st_h, matter_model="halo_model", u_m=u_h)),
     )
     for label, tp, th in pairs:
         npt.assert_allclose(np.asarray(_i2h_jit(g_h, st_h, th)), np.asarray(_i2h_jit(g_p, st_p, tp)), rtol=1e-12, atol=0.0, err_msg=f"{label} I_X")
@@ -390,10 +390,10 @@ def test_ad_vs_fd_lensing_tracers_and_pk_nl(synthetic_grid):
     w_kz, eps = jnp.linspace(0.8, 1.2, g.Nk)[:, None] * jnp.linspace(1.1, 0.9, g.Nz)[None, :], 1e-5
 
     def _mag_hm(a):
-        tr = MagnificationTracer.from_survey(g, surv, structure=st, mag_alpha=a, u_m=u)
+        tr = MagnificationTracer.from_survey(g, surv, structure=st, mag_alpha=a, matter_model="halo_model", u_m=u)
         return jnp.sum(tr.W_mu * (tracer_two_halo_integral(g, st, tr)[0, 0] + tracer_one_halo_auto_power(g, tr)[0, 0, 0]))
     def _cmb_hm(cs):
-        tr = CMBLensingTracer.from_grid(g, structure=st, chi_star=cs, u_m=u)
+        tr = CMBLensingTracer.from_grid(g, structure=st, chi_star=cs, matter_model="halo_model", u_m=u)
         return jnp.sum(tr.W_kappa * (tracer_two_halo_integral(g, st, tr)[0, 0] + tracer_one_halo_auto_power(g, tr)[0, 0, 0]))
     npt.assert_allclose(float(jax.jit(jax.grad(_mag_hm))(1.8)), (float(_mag_hm(1.8 + eps)) - float(_mag_hm(1.8 - eps))) / (2.0 * eps), rtol=1e-6, atol=1e-9)
     npt.assert_allclose(float(jax.jit(jax.grad(_cmb_hm))(1.4e4)), (float(_cmb_hm(1.4e4 + 1.0)) - float(_cmb_hm(1.4e4 - 1.0))) / 2.0, rtol=1e-6, atol=1e-12)
@@ -410,7 +410,7 @@ def test_ad_vs_fd_lensing_tracers_and_pk_nl(synthetic_grid):
     # Counterterm cancellation on O(1)-scaled hmf: u_m == 1 => I_m == 1 => d I_m / d b_h == 0
     g_u = g.with_overrides(hmf_grid=jnp.full((g.NMh, g.Nz), 1e-5))
     def _im_bh(bh):
-        tr = MagnificationTracer.from_window(g_u, jnp.ones(g_u.Nz), structure=replace(st, b_h=bh), u_m=jnp.ones((g_u.Nk, g_u.NMh, g_u.Nz)))
+        tr = MagnificationTracer.from_window(g_u, jnp.ones(g_u.Nz), structure=replace(st, b_h=bh), matter_model="halo_model", u_m=jnp.ones((g_u.Nk, g_u.NMh, g_u.Nz)))
         return jnp.sum(tracer_two_halo_integral(g_u, replace(st, b_h=bh), tr))
     npt.assert_allclose(np.asarray(jax.jit(jax.grad(_im_bh))(st.b_h)), 0.0, rtol=0.0, atol=1e-13)
 
@@ -422,7 +422,7 @@ def test_discrete_continuous_pairing_and_cauchy_schwarz(camb_grid_mnu, planck_ba
     u, surv = _nfw_jit(camb_grid_mnu, st), _build_gal_survey(camb_grid_mnu)
     gal = GalaxyTracer.from_model(camb_grid_mnu, st, surv, hod="GHOD", strict_conformity=False, profile=u)
     cib = CIBTracer.from_model(camb_grid_mnu, st, planck_bandpasses_512, profile=u)
-    mag = MagnificationTracer.from_survey(camb_grid_mnu, surv, structure=st, u_m=u)
+    mag = MagnificationTracer.from_survey(camb_grid_mnu, surv, structure=st, matter_model="halo_model", u_m=u)
 
     for tr in (gal, cib, mag):
         diag = np.diagonal(np.asarray(_p1h_jit(camb_grid_mnu, tr)), axis1=0, axis2=1)
