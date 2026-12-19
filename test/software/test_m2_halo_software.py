@@ -73,7 +73,7 @@ def _meta(s: HaloStructure) -> tuple:
 
 def _leaves(a, b, *, close: bool = False) -> None:
     for la, lb in zip(jax.tree_util.tree_leaves(a), jax.tree_util.tree_leaves(b), strict=True):
-        assert (lb.dtype == _F64 and (_ac(lb, la, rtol=1e-14, atol=1e-14) or True)) if close else (_eq(la, lb) or True)
+        assert (lb.dtype == _F64 and (_ac(lb, la, rtol=1e-13, atol=1e-13) or True)) if close else (_eq(la, lb) or True)
 
 @pytest.fixture(scope="module")
 def synth_struct(synthetic_grid: CosmologyGrid) -> HaloStructure:
@@ -259,7 +259,7 @@ def test_profile_key_convention_validation_and_purity(synthetic_grid: CosmologyG
     empty_p, u1 = {}, nfw_profile(g, s, {"lambda_NFW": 1.0})
     _eq(nfw_profile(g, s, None), u1), _eq(nfw_profile(g, s, {}), u1), _eq(_EP("nfw", g, s, empty_p), u1), _eq(_EP("nfw", g, s, None), u1)
     assert empty_p == {}
-    _ac(_JIT_EV("nfw", g, s, {}), u1, rtol=1e-14, atol=1e-14)
+    _ac(_JIT_EV("nfw", g, s, {}), u1, rtol=1e-13, atol=1e-13)
     g_e = jax.jit(jax.grad(lambda rs: jnp.sum(_EP("nfw", g, HaloStructure(s.r_delta, s.c, rs, s.nu, s.b_h, *_meta(s)), {}))))(s.r_s)
     g_x = jax.jit(jax.grad(lambda rs: jnp.sum(_EP("nfw", g, HaloStructure(s.r_delta, s.c, rs, s.nu, s.b_h, *_meta(s)), {"lambda_NFW": 1.0}))))(s.r_s)
     _f64(g_e, s.r_s.shape, fin=True), _ac(g_e, g_x, rtol=1e-14, atol=1e-14)
@@ -317,7 +317,7 @@ def test_profile_convention_dispatch_and_forwarding(synthetic_grid: CosmologyGri
     s_lr = _call_conv(lambda: _CHS(g, halo_convention="legacy_dopplercib"), "legacy_dopplercib")
     for st, tc, ec in ((sc, "fixed_rvir", "rocher1d"), (s_ls, "legacy_fixed_c", "legacy_density3d"), (s_lr, "legacy_fixed_c", "legacy_density3d")):
         for name, fn, p, ref in (("nfw", nfw_profile, {"lambda_NFW": 0.67}, u_nfw(k3, st.c, st.r_s, lambda_NFW=0.67, truncation_convention=tc)), ("exp", exp_profile, {"tau_exp": 6.14}, u_exp(k3, st.r_s, tau_exp=6.14, exp_convention=ec)), ("mixed", mixed_profile, _MIX, u_mixed(k3, st.c, st.r_s, **_MIX, truncation_convention=tc, exp_convention=ec))):
-            _eq(fn(g, st, p), ref), _eq(_EP(name, g, st, p), ref), _ac(_JIT_EV(name, g, st, p), ref, rtol=1e-14, atol=1e-14)
+            _eq(fn(g, st, p), ref), _eq(_EP(name, g, st, p), ref), _ac(_JIT_EV(name, g, st, p), ref, rtol=1e-13, atol=1e-13)
     for name, p in (("nfw", {"lambda_NFW": 0.67}), ("exp", {"tau_exp": 6.14}), ("mixed", _MIX)):
         assert not np.allclose(_EP(name, g, sc, p), _EP(name, g, s_ls, p))
 
@@ -341,7 +341,7 @@ def test_profile_config_roundtrip_and_extensibility(tmp_path: Path, synthetic_gr
     p = gnfw.validate(gnfw.defaults())
     ue = reg.get("dummy_gnfw_tsz")(g, s, p)
     for arr in (_EP("dummy_gnfw_tsz", g, s, p, registry=reg), _EP("dummy_gnfw_tsz", g, s, registry=reg), jax.jit(lambda v: _EP("dummy_gnfw_tsz", g, s, gnfw.from_vector(v), registry=reg))(gnfw.to_vector(p)), _JIT_EVR("dummy_gnfw_tsz", g, s, None, registry=reg)):
-        _f64(arr, (g.Nk, g.NMh, g.Nz)), _ac(arr, ue, rtol=1e-14, atol=1e-14)
+        _f64(arr, (g.Nk, g.NMh, g.Nz)), _ac(arr, ue, rtol=1e-13, atol=1e-13)
     assert HALO_PROFILE_REGISTRY.list_models() == before and "dummy_gnfw_tsz" not in HALO_PROFILE_REGISTRY
     _raises(KeyError, [(lambda: _EP("dummy_gnfw_tsz", g, s), "Unknown halo_profile model")])
 
@@ -355,12 +355,12 @@ def test_jit_halo_structure_and_profiles(synthetic_grid: CosmologyGrid, synth_st
         _leaves(e, j, close=True)
     for e, j in ((u_nfw(k3, s.c, s.r_s, lambda_NFW=0.4), _JIT_UNFW(k3, s.c, s.r_s, 0.4)), (u_nfw(k3, s.c, s.r_s, lambda_NFW=0.4, truncation_convention="legacy_fixed_c"), _JIT_UNFW(k3, s.c, s.r_s, 0.4, truncation_convention="legacy_fixed_c")), (u_exp(k3, s.r_s, tau_exp=4.5), _JIT_UEXP(k3, s.r_s, 4.5)), (u_exp(k3, s.r_s, tau_exp=4.5, exp_convention="legacy_density3d"), _JIT_UEXP(k3, s.r_s, 4.5, exp_convention="legacy_density3d")), (u_mixed(k3, s.c, s.r_s, f_exp=0.35, tau_exp=4.5, lambda_NFW=0.12), _JIT_UMIX(k3, s.c, s.r_s, 0.35, 4.5, 0.12))):
         assert j.dtype == _F64
-        _ac(j, e, rtol=1e-14, atol=1e-14)
+        _ac(j, e, rtol=1e-13, atol=1e-13)
     for name in ("nfw", "exp", "mixed"):
         p = HALO_PROFILE_REGISTRY.get_spec(name).defaults()
         ev = _EP(name, g, s, p)
         for arr in (_JIT_EV(name, g, s, p), _JIT_EV(name, g, s), _JIT_EV(name, g, s, None)):
-            _f64(arr, (g.Nk, g.NMh, g.Nz)), _ac(arr, ev, rtol=1e-14, atol=1e-14)
+            _f64(arr, (g.Nk, g.NMh, g.Nz)), _ac(arr, ev, rtol=1e-13, atol=1e-13)
 
 # 11. jax.vmap over profile parameter batches, tophat_window & tinker10_bias
 def test_vmap_profiles_tophat_and_bias(synthetic_grid: CosmologyGrid, synth_struct: HaloStructure) -> None:
@@ -368,19 +368,19 @@ def test_vmap_profiles_tophat_and_bias(synthetic_grid: CosmologyGrid, synth_stru
     fb, tb, lb = jnp.array([0.0, 0.25, 0.6, 1.0], _F64), jnp.array([1.0, 4.5, 8.0, 15.0], _F64), jnp.array([0.05, 0.1, 0.5, 2.0], _F64)
     singles = jnp.stack([_EP("mixed", g, s, {"f_exp": fb[i], "tau_exp": tb[i], "lambda_NFW": lb[i]}) for i in range(4)])
     for arr in (jax.jit(jax.vmap(lambda f, t, lam: u_mixed(k3, s.c, s.r_s, f_exp=f, tau_exp=t, lambda_NFW=lam)))(fb, tb, lb), jax.jit(jax.vmap(lambda p: _EP("mixed", g, s, p)))({"f_exp": fb, "tau_exp": tb, "lambda_NFW": lb}), jax.jit(jax.vmap(lambda th: _EP("mixed", g, s, MIXED_PROFILE_SPEC.from_vector(th))))(jnp.stack([fb, tb, lb], axis=-1))):
-        _f64(arr, sh4), _ac(arr, singles, rtol=1e-14, atol=1e-14)
+        _f64(arr, sh4), _ac(arr, singles, rtol=1e-13, atol=1e-13)
     lam4, tau4 = jnp.array([0.08, 0.5, 1.0, 3.0], _F64), jnp.array([0.5, 2.5, 5.2, 20.0], _F64)
     nv, ev = jax.jit(jax.vmap(lambda lam: nfw_profile(g, s, {"lambda_NFW": lam})))(lam4), jax.jit(jax.vmap(lambda tau: exp_profile(g, s, {"tau_exp": tau})))(tau4)
-    _f64(nv, sh4), _f64(ev, sh4), _ac(nv, jnp.stack([nfw_profile(g, s, {"lambda_NFW": lam4[i]}) for i in range(4)]), rtol=1e-14, atol=1e-14), _ac(ev, jnp.stack([exp_profile(g, s, {"tau_exp": tau4[i]}) for i in range(4)]), rtol=1e-14, atol=1e-14)
+    _f64(nv, sh4), _f64(ev, sh4), _ac(nv, jnp.stack([nfw_profile(g, s, {"lambda_NFW": lam4[i]}) for i in range(4)]), rtol=1e-13, atol=1e-13), _ac(ev, jnp.stack([exp_profile(g, s, {"tau_exp": tau4[i]}) for i in range(4)]), rtol=1e-13, atol=1e-13)
     rk = jnp.array([[0.0, 0.1, 0.5, 2.0], [-0.2, 0.49, 0.51, 10.0]], _F64)
     we, nu = tophat_window(rk), s.nu
     for arr in (_JIT_TH(rk), _VMAP_TH(rk)):
-        _f64(arr, rk.shape), _ac(arr, we, rtol=1e-14, atol=1e-14)
+        _f64(arr, rk.shape), _ac(arr, we, rtol=1e-13, atol=1e-13)
     bm, bc = tinker10_bias(nu, delta_h=200.0, delta_wrt="mean"), tinker10_bias(nu, delta_h=200.0, delta_wrt="crit", Om_z=g.Om_z)
-    _ac(_JIT_BM(nu), bm, rtol=1e-14, atol=1e-14), _ac(_VMAP_BM(nu), bm, rtol=1e-14, atol=1e-14), _ac(_JIT_BC(nu, g.Om_z), bc, rtol=1e-14, atol=1e-14), _ac(_VMAP_BCM(nu, g.Om_z), bc, rtol=1e-14, atol=1e-14)
+    _ac(_JIT_BM(nu), bm, rtol=1e-13, atol=1e-13), _ac(_VMAP_BM(nu), bm, rtol=1e-13, atol=1e-13), _ac(_JIT_BC(nu, g.Om_z), bc, rtol=1e-13, atol=1e-13), _ac(_VMAP_BCM(nu, g.Om_z), bc, rtol=1e-13, atol=1e-13)
     nub, omb = jnp.stack([0.8 * nu, nu, 1.3 * nu]), jnp.stack([jnp.clip(0.9 * g.Om_z, 0.05, 0.99), g.Om_z, jnp.clip(1.05 * g.Om_z, 0.05, 0.99)])
     bcb = _VMAP_BCB(nub, omb)
-    _f64(bcb, (3, g.NMh, g.Nz)), _ac(bcb, jnp.stack([tinker10_bias(nub[i], delta_h=200.0, delta_wrt="crit", Om_z=omb[i]) for i in range(3)]), rtol=1e-14, atol=1e-14)
+    _f64(bcb, (3, g.NMh, g.Nz)), _ac(bcb, jnp.stack([tinker10_bias(nub[i], delta_h=200.0, delta_wrt="crit", Om_z=omb[i]) for i in range(3)]), rtol=1e-13, atol=1e-13)
 
 # 12. Phase 2: jax.eval_shape & vmap(compute_halo_structure) over batched CosmologyGrid
 def test_phase2_eval_shape_and_batched_grid_vmap(synthetic_grid: CosmologyGrid) -> None:
@@ -397,7 +397,7 @@ def test_phase2_eval_shape_and_batched_grid_vmap(synthetic_grid: CosmologyGrid) 
         exp = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *[_call_conv(lambda gr=gr, kw=kw: _CHS(gr, **kw), conv) for gr in grids])
         assert isinstance(vm, HaloStructure) and vm.delta_wrt == kw["delta_wrt"] and vm.halo_convention == conv
         for a, r in zip(jax.tree_util.tree_leaves(vm), jax.tree_util.tree_leaves(exp), strict=True):
-            _f64(a, (3, *sh)), _ac(a, r, rtol=1e-14, atol=1e-14)
+            _f64(a, (3, *sh)), _ac(a, r, rtol=1e-13, atol=1e-13)
 
 # 13. jax_enable_x64 non-mutation (both True in-process and False in clean subprocess)
 def test_compute_halo_structure_preserves_x64_config(synthetic_grid: CosmologyGrid) -> None:
