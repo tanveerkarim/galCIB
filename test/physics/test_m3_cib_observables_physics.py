@@ -304,8 +304,8 @@ def test_ad_vs_fd_hessian_and_phase2_grid_grad(synthetic_grid, planck_bandpasses
                 ap[grp], am[grp] = {**pdict, k: float(v0) + eps}, {**pdict, k: float(v0) - eps}
                 fp = float(_obs_scalars(synthetic_grid, st, _eval_y23_z05(synthetic_grid, planck_bandpasses_512, *ap))[obs_name])
                 fm = float(_obs_scalars(synthetic_grid, st, _eval_y23_z05(synthetic_grid, planck_bandpasses_512, *am))[obs_name])
-                if grp == 1 and obs_name in ("b_eff", "f_sat", "mean_Mh"):
-                    # Mass-independent Y23 SED cancels identically in ratio observables (exact deriv = 0).
+                if (grp == 1 or k == "eta_max") and obs_name in ("b_eff", "f_sat", "mean_Mh"):
+                    # Mass-independent SED and linear SFR amplitude eta_max cancel in ratio observables (exact deriv = 0).
                     assert abs(ad) < 1e-12 * max(1.0, abs(fp)), (
                         f"Expected zero AD for {obs_name}.{k}, got {ad} (scale={fp})"
                     )
