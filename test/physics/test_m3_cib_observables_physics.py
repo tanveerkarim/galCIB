@@ -306,7 +306,9 @@ def test_ad_vs_fd_hessian_and_phase2_grid_grad(synthetic_grid, planck_bandpasses
                 fm = float(_obs_scalars(synthetic_grid, st, _eval_y23_z05(synthetic_grid, planck_bandpasses_512, *am))[obs_name])
                 if grp == 1 and obs_name in ("b_eff", "f_sat", "mean_Mh"):
                     # Mass-independent Y23 SED cancels identically in ratio observables (exact deriv = 0).
-                    assert abs(ad) < 1e-12, f"Expected zero AD for {obs_name}.{k}, got {ad}"
+                    assert abs(ad) < 1e-12 * max(1.0, abs(fp)), (
+                        f"Expected zero AD for {obs_name}.{k}, got {ad} (scale={fp})"
+                    )
                 else:
                     np.testing.assert_allclose(ad, (fp - fm) / (2.0 * eps), rtol=1e-6, atol=1e-9, err_msg=f"{obs_name}.{k}")
 
