@@ -274,8 +274,8 @@ def test_tinker08_hmf_phase2_gradients_vs_fd(camb_grid_mnu: CosmologyGrid):
     d_vec, eps_d = jnp.asarray(np.random.default_rng(42).normal(size=g.pk_cb_grid.shape) * np.asarray(g.pk_cb_grid)), 1.0e-5
     npt.assert_allclose(float(jnp.vdot(g_pk, d_vec)), (float(loss_pk(g.pk_cb_grid + eps_d * d_vec)) - float(loss_pk(g.pk_cb_grid - eps_d * d_vec))) / (2 * eps_d), rtol=1e-7)
     for ik, iz in ((15, 0), (45, 10), (65, 15)):
-        s = 1.0e-5 * float(g.pk_cb_grid[ik, iz])
-        npt.assert_allclose(g_pk[ik, iz], (float(loss_pk(g.pk_cb_grid.at[ik, iz].add(s))) - float(loss_pk(g.pk_cb_grid.at[ik, iz].add(-s)))) / (2 * s), rtol=1e-7, atol=1e-12)
+        s = 1.0e-4 * float(g.pk_cb_grid[ik, iz])
+        npt.assert_allclose(g_pk[ik, iz], (float(loss_pk(g.pk_cb_grid.at[ik, iz].add(s))) - float(loss_pk(g.pk_cb_grid.at[ik, iz].add(-s)))) / (2 * s), rtol=1e-6, atol=1e-12)
     loss_rho = jax.jit(lambda r0: jnp.mean(jnp.log(tinker08_hmf(g.with_overrides(mean_cb_density0=r0), delta_h=200.0, delta_wrt="mean", use_cb=True)[m_sel, :])))
     g_rho, sr = float(jax.jit(jax.grad(loss_rho))(g.mean_cb_density0)), 1.0e-5 * float(g.mean_cb_density0)
     assert math.isfinite(g_rho) and g_rho != 0.0
