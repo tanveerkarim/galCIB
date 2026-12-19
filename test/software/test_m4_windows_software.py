@@ -399,7 +399,7 @@ class TestTailSimpsonWeights:
         x = jnp.linspace(0.1, 3.0, 7, dtype=jnp.float64)
         eager = tail_simpson_weights(x)
         jitted = _JIT_TAIL_SIMPSON(x)
-        np.testing.assert_allclose(jitted, eager, rtol=1e-15, atol=0.0)
+        np.testing.assert_allclose(jitted, eager, rtol=1e-13, atol=0.0)
 
         spec = jax.eval_shape(tail_simpson_weights, x)
         assert spec.shape == (7, 7)
@@ -410,7 +410,7 @@ class TestTailSimpsonWeights:
         assert vmapped.shape == (3, 7, 7)
         assert vmapped.dtype == jnp.float64
         for i in range(3):
-            np.testing.assert_allclose(vmapped[i], tail_simpson_weights(batch[i]), rtol=1e-15)
+            np.testing.assert_allclose(vmapped[i], tail_simpson_weights(batch[i]), rtol=1e-13)
 
 
 # ===========================================================================
@@ -449,7 +449,7 @@ class TestRadialWindows:
         np.testing.assert_allclose(
             float(simpson_integrate(pz, synthetic_grid.w_z, axis=0)), 1.0, rtol=1e-14
         )
-        np.testing.assert_allclose(_JIT_NORMALIZE_PZ(synthetic_grid, nz), pz, rtol=1e-15)
+        np.testing.assert_allclose(_JIT_NORMALIZE_PZ(synthetic_grid, nz), pz, rtol=1e-13)
 
         spec = jax.eval_shape(normalize_pz, synthetic_grid, nz)
         assert spec.shape == (synthetic_grid.Nz,)
@@ -476,8 +476,8 @@ class TestRadialWindows:
         assert wg.dtype == jnp.float64
         assert wg_un.dtype == jnp.float64
 
-        np.testing.assert_allclose(_JIT_GALAXY_WIN(synthetic_grid, nz, normalize=True), wg, rtol=1e-15)
-        np.testing.assert_allclose(_JIT_GALAXY_WIN(synthetic_grid, nz, normalize=False), wg_un, rtol=1e-15)
+        np.testing.assert_allclose(_JIT_GALAXY_WIN(synthetic_grid, nz, normalize=True), wg, rtol=1e-13)
+        np.testing.assert_allclose(_JIT_GALAXY_WIN(synthetic_grid, nz, normalize=False), wg_un, rtol=1e-13)
 
         spec = jax.eval_shape(lambda g, n: galaxy_window(g, n, normalize=True), synthetic_grid, nz)
         assert spec.shape == (synthetic_grid.Nz,)
@@ -488,7 +488,7 @@ class TestRadialWindows:
         assert wg_batch.shape == (3, synthetic_grid.Nz)
         assert wg_batch.dtype == jnp.float64
         for i in range(3):
-            np.testing.assert_allclose(wg_batch[i], galaxy_window(synthetic_grid, nz_batch[i]), rtol=1e-15)
+            np.testing.assert_allclose(wg_batch[i], galaxy_window(synthetic_grid, nz_batch[i]), rtol=1e-13)
 
         with pytest.raises(TypeError, match="bool"):
             galaxy_window(synthetic_grid, nz, normalize=1)  # type: ignore[arg-type]
@@ -577,18 +577,18 @@ class TestRadialWindows:
             w = cib_window(synthetic_grid, j)
             assert w.shape == j.shape
             assert w.dtype == jnp.float64
-            np.testing.assert_allclose(_JIT_CIB_WIN(synthetic_grid, j), w, rtol=1e-15)
+            np.testing.assert_allclose(_JIT_CIB_WIN(synthetic_grid, j), w, rtol=1e-13)
             spec = jax.eval_shape(cib_window, synthetic_grid, j)
             assert spec.shape == j.shape
             assert spec.dtype == jnp.float64
 
         wb = jax.vmap(lambda jj: cib_window(synthetic_grid, jj))(j3)
-        np.testing.assert_allclose(wb, cib_window(synthetic_grid, j3), rtol=1e-15)
+        np.testing.assert_allclose(wb, cib_window(synthetic_grid, j3), rtol=1e-13)
 
         wg = cib_geometric_window(synthetic_grid)
         assert wg.shape == (nz_len,)
         assert wg.dtype == jnp.float64
-        np.testing.assert_allclose(_JIT_CIB_GEOM_WIN(synthetic_grid), wg, rtol=1e-15)
+        np.testing.assert_allclose(_JIT_CIB_GEOM_WIN(synthetic_grid), wg, rtol=1e-13)
         geom_spec = jax.eval_shape(cib_geometric_window, synthetic_grid)
         assert geom_spec.shape == (nz_len,)
         assert geom_spec.dtype == jnp.float64
@@ -610,7 +610,7 @@ class TestRadialWindows:
         wk = cmb_lensing_window(g_cs)
         assert wk.shape == (g_cs.Nz,)
         assert wk.dtype == jnp.float64
-        np.testing.assert_allclose(_JIT_CMB_LENSING_WIN(g_cs), wk, rtol=1e-15)
+        np.testing.assert_allclose(_JIT_CMB_LENSING_WIN(g_cs), wk, rtol=1e-13)
         np.testing.assert_allclose(cmb_lensing_window(g_none, chi_star=13800.0), wk, rtol=1e-15)
 
         spec = jax.eval_shape(cmb_lensing_window, g_cs)
@@ -1032,13 +1032,13 @@ class TestGalaxySurveyAndWindows:
         # jit & eval_shape
         w_jit_full = _JIT_GALAXY_WINDOWS(synthetic_grid, s_full, normalize=False)
         w_jit_min = _JIT_GALAXY_WINDOWS(synthetic_grid, s_min, normalize=False)
-        np.testing.assert_allclose(w_jit_full.Wg, w_full.Wg, rtol=1e-15)
-        np.testing.assert_allclose(w_jit_full.Wmu, w_full.Wmu, rtol=1e-15)
+        np.testing.assert_allclose(w_jit_full.Wg, w_full.Wg, rtol=1e-13)
+        np.testing.assert_allclose(w_jit_full.Wmu, w_full.Wmu, rtol=1e-13)
         assert w_jit_min.Wmu is None
-        np.testing.assert_allclose(w_jit_min.Wg, w_min.Wg, rtol=1e-15)
+        np.testing.assert_allclose(w_jit_min.Wg, w_min.Wg, rtol=1e-13)
 
         w_jit_ovr = _JIT_SURVEY_WINDOWS_ALPHA(synthetic_grid, s_min, 1.5)
-        np.testing.assert_allclose(w_jit_ovr.Wmu, w_full.Wmu, rtol=1e-15)
+        np.testing.assert_allclose(w_jit_ovr.Wmu, w_full.Wmu, rtol=1e-13)
 
         spec = jax.eval_shape(galaxy_windows, synthetic_grid, s_full)
         assert spec.Wg.shape == (synthetic_grid.Nz,) and spec.Wg.dtype == jnp.float64

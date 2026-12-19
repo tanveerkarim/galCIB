@@ -26,6 +26,7 @@ Independent, non-tautological external/analytic oracles covering:
 
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 import warnings
 
 from astropy.cosmology import Planck18
@@ -42,7 +43,7 @@ from galCIB.numerics.config import enable_x64
 from galCIB.numerics.quadrature import simpson_integrate, simpson_weights, tail_simpson_weights
 from galCIB.physics.cib.emissivity import combine_cib_emissivity
 from galCIB.physics.cib.observables import mean_cib_intensity, mean_emissivity
-from galCIB.physics.cib.sed import load_planck_bandpasses, sed_y23
+from galCIB.physics.cib.sed import sed_y23
 from galCIB.physics.cib.sfr import evaluate_sfr
 from galCIB.survey.survey import Survey
 from galCIB.survey.window import compute_Wcib, compute_Wg, compute_Wmu
@@ -175,21 +176,21 @@ def _make_nonuniform_grid(n: int, seed: int = 123) -> np.ndarray:
 
 
 @pytest.fixture(scope="module")
-def planck18_pair():
-    """Matched physical (use_little_h=False) and little-h (True) Astropy Planck18 pairs."""
-    zs = np.linspace(0.05, 4.0, 25, dtype=np.float64)
-    ks_p = np.geomspace(1e-3, 10.0, 21, dtype=np.float64)
-    Mh_p = np.geomspace(1e9, 1e15, 25, dtype=np.float64)
-
-    cosmo_p = Cosmology(zs, ks_p, Mh_p, use_little_h=False)
-    h = float(cosmo_p.h)
-    cosmo_h = Cosmology(zs, ks_p / h, Mh_p * h, use_little_h=True)
-    return cosmo_p, cosmo_h, cosmo_p.to_jax_grid(), cosmo_h.to_jax_grid()
+def planck18_pair(camb_cosmo_mnu, camb_grid_mnu, camb_grid_mnu_h):
+    """Reuse session-scoped Astropy Planck18 physical and little-h fixtures."""
+    cosmo_h_stub = SimpleNamespace(
+        chi=np.asarray(camb_grid_mnu_h.chi),
+        H0=float(camb_grid_mnu_h.H0),
+        c=float(camb_grid_mnu_h.c_km_s),
+        Om0=float(camb_grid_mnu_h.Om0),
+    )
+    return camb_cosmo_mnu, cosmo_h_stub, camb_grid_mnu, camb_grid_mnu_h
 
 
 @pytest.fixture(scope="module")
-def planck_bandpasses():
-    return load_planck_bandpasses(_FILTERS_DIR, nu_obs=(353, 545, 857))
+def planck_bandpasses(planck_bandpasses_512):
+    """Reuse compressed n_quad=512 Planck HFI 353/545/857 GHz session fixture."""
+    return planck_bandpasses_512
 
 
 # ---------------------------------------------------------------------------
@@ -752,21 +753,22 @@ def test_external_chi_star_and_physical_magnitude_sanity(planck18_pair, planck_b
     chi_star_astropy = float(Planck18.comoving_distance(cosmo_p.z_star).value)
     npt.assert_allclose(cosmo_p.chi_star, chi_star_astropy, rtol=1e-4, atol=0.0)
 
-    # Physical DESI ELG window magnitude sanity on Planck18
+    # Physical DESI ELG window magnitude sanity on session Planck18 grid
     zs_elg, pz_elg_raw = _load_e2e_dndz()
-    grid_elg = Cosmology(zs_elg, np.geomspace(1e-3, 1.0, 5), np.geomspace(1e10, 1e14, 5), use_little_h=False).to_jax_grid()
-    wg_elg = np.asarray(galaxy_window(grid_elg, pz_elg_raw, normalize=True))
-    wmu_elg = np.asarray(magnification_window(grid_elg, pz_elg_raw, mag_alpha=2.225, normalize=True))
-    wk_elg = np.asarray(cmb_lensing_window(grid_elg))
+    zs_g = np.asarray(grid_p.z)
+    pz_elg_g = np.interp(zs_g, zs_elg, pz_elg_raw, left=0.0, right=0.0)
+    wg_elg = np.asarray(galaxy_window(grid_p, pz_elg_g, normalize=True))
+    wmu_elg = np.asarray(magnification_window(grid_p, pz_elg_g, mag_alpha=2.225, normalize=True))
+    wk_elg = np.asarray(cmb_lensing_window(grid_p))
 
     assert np.all(wg_elg >= 0.0) and 1e-4 < np.max(wg_elg) < 5e-3
     assert np.all(wmu_elg >= 0.0) and 1e-5 < np.max(wmu_elg) < 5e-4
     assert np.all(wk_elg > 0.0) and 1e-4 < np.max(wk_elg) < 2e-3
-    # At z ~ 2, CMB lensing W_kappa ~ 2-3e-4 Mpc^-1 (and grows with (1+z)*chi through z=10)
-    idx_z2 = int(np.argmin(np.abs(zs_elg - 2.0)))
+    # At z ~ 2, CMB lensing W_kappa ~ 2-3e-4 Mpc^-1 (and grows with (1+z)*chi through z=4)
+    idx_z2 = int(np.argmin(np.abs(zs_g - 2.0)))
     assert 1e-4 < float(wk_elg[idx_z2]) < 5e-4
     # DESI ELG W_g peaks around z ~ 0.8 - 1.5
-    z_wg_peak = float(zs_elg[int(np.argmax(wg_elg))])
+    z_wg_peak = float(zs_g[int(np.argmax(wg_elg))])
     assert 0.8 <= z_wg_peak <= 1.5
 
     # CIB monopole ordering & redshift-frequency downsizing on Planck18
