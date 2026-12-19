@@ -159,8 +159,11 @@ class CosmologyGrid:
         mnu: Sum of neutrino masses ``sum m_nu``, scalar ``()`` [``eV``].
         use_little_h: Static boolean indicating whether ``k``, ``Mh``,
             ``log10Mh``, ``chi``, ``dchi_dz``, ``geom_factor``, ``pk_grid``,
-            ``pk_cb_grid``, and ``hmf_grid`` carry little-``h`` factors.
+            ``pk_cb_grid``, ``hmf_grid``, and ``chi_star`` carry little-``h``
+            factors.
         c_km_s: Speed of light in ``km s^-1`` (static metadata, strictly positive).
+        chi_star: Optional comoving radial distance to CMB last scattering
+            ``chi(z_*)``, scalar ``()`` [``cMpc`` or ``cMpc / h``].
     """
 
     z: Array
@@ -194,8 +197,9 @@ class CosmologyGrid:
     mnu: Array
     use_little_h: bool = False
     c_km_s: float = _SPEED_OF_LIGHT_KM_S
+    chi_star: Array | None = None
 
-    def tree_flatten(self) -> tuple[tuple[Array, ...], tuple[bool, float]]:
+    def tree_flatten(self) -> tuple[tuple[Array | None, ...], tuple[bool, float]]:
         children = (
             self.z,
             self.k,
@@ -226,16 +230,22 @@ class CosmologyGrid:
             self.Onu_z,
             self.mean_cb_density0,
             self.mnu,
+            self.chi_star,
         )
         aux = (self.use_little_h, self.c_km_s)
         return children, aux
 
     @classmethod
     def tree_unflatten(
-        cls, aux_data: tuple[bool, float], children: tuple[Array, ...]
+        cls, aux_data: tuple[bool, float], children: tuple[Array | None, ...]
     ) -> "CosmologyGrid":
         use_little_h, c_km_s = aux_data
-        return cls(*children, use_little_h=use_little_h, c_km_s=c_km_s)
+        return cls(
+            *children[:29],  # type: ignore[arg-type]
+            use_little_h=use_little_h,
+            c_km_s=c_km_s,
+            chi_star=children[29],
+        )
 
     @property
     def Nz(self) -> int:
@@ -296,6 +306,15 @@ class CosmologyGrid:
         if self.use_little_h:
             return self.chi / self.h
         return self.chi
+
+    @property
+    def chi_star_mpc(self) -> Array | None:
+        """Comoving distance to CMB last scattering ``chi_*`` in ``h``-free ``cMpc``, scalar ``()`` or ``None``."""
+        if self.chi_star is None:
+            return None
+        if self.use_little_h:
+            return self.chi_star / self.h
+        return self.chi_star
 
     @property
     def dchi_dz_mpc(self) -> Array:
@@ -441,6 +460,9 @@ class CosmologyGrid:
         - ``Hz``, ``c_km_s``, ``use_little_h``, or ``H0`` (when
           ``use_little_h=True``) -> recomputes ``dchi_dz`` and ``geom_factor``.
         - ``chi`` or ``dchi_dz`` -> recomputes ``geom_factor``.
+        - ``use_little_h`` transition (when ``chi_star`` is present and not
+          explicitly overridden) -> rescales ``chi_star`` by ``new_h``
+          (``False -> True``) or divides by old ``self.h`` (``True -> False``).
         - ``pk_grid`` -> updates ``pk_cb_grid`` **only** when ``mnu == 0``
           (massless grids); on massive-neutrino grids (``mnu > 0``),
           ``self.pk_cb_grid`` is preserved untouched unless ``pk_cb_grid`` is
@@ -494,6 +516,7 @@ class CosmologyGrid:
             "w_lnk",
             "use_little_h",
             "c_km_s",
+            "chi_star",
         }
         unknown = set(kwargs) - allowed
         if unknown:
@@ -543,6 +566,19 @@ class CosmologyGrid:
         else:
             pk_cb_val = self.pk_cb_grid
 
+        if (
+            eff_use_little_h != self.use_little_h
+            and "chi_star" not in kwargs
+            and self.chi_star is not None
+        ):
+            if eff_use_little_h:
+                new_h = jnp.asarray(kwargs.get("H0", self.H0), dtype=jnp.float64) / 100.0
+                chi_star_val: Array | None = self.chi_star * new_h
+            else:
+                chi_star_val = self.chi_star / self.h
+        else:
+            chi_star_val = self.chi_star
+
         base: dict[str, Any] = {
             "z": self.z,
             "k": self.k,
@@ -580,6 +616,7 @@ class CosmologyGrid:
             "w_lnk": None if ("k" in kwargs and "w_lnk" not in kwargs) else self.w_lnk,
             "use_little_h": self.use_little_h,
             "c_km_s": self.c_km_s,
+            "chi_star": chi_star_val,
         }
         base.update(kwargs)
         base["_warn_little_h"] = eff_use_little_h and not self.use_little_h
@@ -629,6 +666,7 @@ class CosmologyGrid:
             geom_factor=cosmo.geom_factor,
             use_little_h=bool(cosmo.use_little_h),
             c_km_s=float(cosmo.c),
+            chi_star=getattr(cosmo, "chi_star", None),
             _warn_little_h=False,
         )
 
@@ -666,6 +704,7 @@ class CosmologyGrid:
         w_lnk: Any | None = None,
         use_little_h: bool = False,
         c_km_s: float = _SPEED_OF_LIGHT_KM_S,
+        chi_star: Any | None = None,
         _warn_little_h: bool = True,
         _warn_stacklevel: int = 3,
     ) -> "CosmologyGrid":
@@ -961,6 +1000,20 @@ class CosmologyGrid:
                 f"w_z={w_z_a.shape}, w_lnk={w_k.shape}."
             )
 
+        if chi_star is None:
+            chi_star_a: Array | None = None
+        else:
+            chi_star_a = jnp.asarray(chi_star, dtype=jnp.float64)
+            if chi_star_a.ndim != 0:
+                raise ValueError(
+                    f"CosmologyGrid.chi_star must be scalar (), got shape {chi_star_a.shape}."
+                )
+            _check_concrete_bounds(
+                _try_concrete_np(chi_star),
+                strict_gt=0.0,
+                message="CosmologyGrid.chi_star must be finite and strictly positive.",
+            )
+
         if use_h_flag and _warn_little_h:
             _warn_little_h_basis(stacklevel=_warn_stacklevel)
 
@@ -996,4 +1049,5 @@ class CosmologyGrid:
             mnu=mnu_a,
             use_little_h=use_h_flag,
             c_km_s=c_val,
+            chi_star=chi_star_a,
         )

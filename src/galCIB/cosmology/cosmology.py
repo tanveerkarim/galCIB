@@ -224,10 +224,10 @@ class Cosmology:
         n_massive_neutrinos: Optional override for number of massive neutrino
             eigenstates.
         use_little_h: If ``True``, input/output ``k``, ``Mh``, ``chi``,
-            ``dchi_dz``, ``pk_grid``, ``pk_cb_grid``, and ``hmf_grid`` use
-            little-``h`` units and a ``UserWarning`` is emitted; ``False``
-            (default) uses canonical ``h``-free comoving units. Must be a
-            Python ``bool``.
+            ``dchi_dz``, ``chi_star``, ``pk_grid``, ``pk_cb_grid``, and
+            ``hmf_grid`` use little-``h`` units and a ``UserWarning`` is emitted;
+            ``False`` (default) uses canonical ``h``-free comoving units. Must be
+            a Python ``bool``.
         hmf_grid: Optional user-supplied custom halo mass function array of
             shape ``(NMh, Nz)`` in the active unit convention
             (``Mpc^-3 dex^-1`` or ``h^3 Mpc^-3 dex^-1``). When supplied,
@@ -249,7 +249,10 @@ class Cosmology:
         ``WantCls=False`` and rescaled linearly to target ``sigma8``;
         ``self.camb_results`` retains the initial unscaled ``As`` and
         ``self.camb_pk_scale`` stores the exact linear scaling factor
-        ``(self.sigma8 / camb_results.get_sigma8_0())**2``.
+        ``(self.sigma8 / camb_results.get_sigma8_0())**2``. Also populates
+        ``self.z_star`` (CAMB ``get_derived_params()["zstar"]``) and
+        ``self.chi_star`` (comoving distance to ``z_star`` in ``cMpc`` or
+        ``cMpc / h``).
     """
 
     def __init__(
@@ -541,6 +544,13 @@ class Cosmology:
         self.chi = chi_phys * self.h if self.use_little_h else chi_phys
         dchi_dz_phys = self.c / self.Hz
         self.dchi_dz = dchi_dz_phys * self.h if self.use_little_h else dchi_dz_phys
+
+        derived = results.get_derived_params()
+        self.z_star: float = float(derived["zstar"])
+        chi_star_phys = float(results.comoving_radial_distance(self.z_star))
+        self.chi_star: float = (
+            chi_star_phys * self.h if self.use_little_h else chi_star_phys
+        )
 
         self.Ob_z = np.asarray(
             [results.get_Omega("baryon", float(zi)) for zi in self.z], dtype=np.float64
