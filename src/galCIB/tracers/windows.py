@@ -443,6 +443,18 @@ def cmb_lensing_window(
 
 _SURVEY_REEXPORTS = ("GalaxySurvey", "GalaxyWindows", "galaxy_windows")
 
+__all__ = [
+    "mag_alpha_from_s",
+    "mag_s_from_alpha",
+    "normalize_pz",
+    "galaxy_window",
+    "magnification_window",
+    "cib_window",
+    "cib_geometric_window",
+    "cmb_lensing_window",
+    *_SURVEY_REEXPORTS,
+]
+
 
 def __getattr__(name: str) -> Any:
     """Lazy backward-compatible re-exports after Unit 1 follow-up m4 split."""
@@ -451,3 +463,8 @@ def __getattr__(name: str) -> Any:
 
         return getattr(surveys, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    """Expose lazy survey re-exports in ``dir(galCIB.tracers.windows)``."""
+    return sorted(set(globals()) | set(_SURVEY_REEXPORTS))

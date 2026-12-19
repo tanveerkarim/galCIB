@@ -44,7 +44,7 @@ _JIT_K_HF = jax.jit(lambda g: CMBLensingTracer.from_grid(g, matter_model="halofi
 _VMAP_G_I2H = jax.jit(jax.vmap(lambda g, st, s, o, u: tracer_two_halo_integral(g, st, GalaxyTracer.from_occupation(g, s, o, u, normalize_to_dndz=True)), in_axes=(None, None, None, 0, None)))
 _VMAP_C_P1H = jax.jit(jax.vmap(lambda g, e, u: tracer_one_halo_auto_power(g, CIBTracer.from_emissivity(g, e, u)), in_axes=(None, 0, None)))
 _VMAP_M_I2H = jax.jit(jax.vmap(lambda g, st, w: tracer_two_halo_integral(g, st, MagnificationTracer.from_window(g, w, structure=st, matter_model="halo_model")), in_axes=(None, None, 0)))
-_VMAP_K_P1H = jax.jit(jax.vmap(lambda g, pk: tracer_one_halo_auto_power(g, CMBLensingTracer.from_grid(g, matter_model="halofit", pk_nl=pk)), in_axes=(None, 0)))
+_VMAP_K_PKNL = jax.jit(jax.vmap(lambda g, pk: CMBLensingTracer.from_grid(g, matter_model="halofit", pk_nl=pk).halo_kernel.pk_nl, in_axes=(None, 0)))
 
 _GKEYS = (
     "z", "k", "Mh", "chi", "Hz", "H0", "Om0", "Ode0", "Ob_z", "Om_z", "Ocb0", "Ocb_z",
@@ -60,48 +60,31 @@ def _hf(g: CosmologyGrid, *, to_h: bool, H0: float | None = None) -> dict:
     return {**out, "H0": H0} if H0 is not None else out
 def _cap(fn):
     with warnings.catch_warnings(record=True) as rec:
-        warnings.simplefilter("always")
-        return fn(), [w for w in rec if issubclass(w.category, UserWarning)]
+        return warnings.simplefilter("always") or (fn(), [w for w in rec if issubclass(w.category, UserWarning)])
 def _raises(exc, cases) -> None:
     for fn, pat in cases:
         with pytest.raises(exc, match=pat):
             fn()
 def _make_u_sat(g: CosmologyGrid) -> jnp.ndarray:
     return 1.0 / (1.0 + (g.k[:, None, None] / 5.0) ** 2 + 0.0 * g.Mh[None, :, None] + 0.0 * g.z[None, None, :])
-
-
 def _make_survey(g: CosmologyGrid, *, with_dndz: bool = True, with_alpha: bool = True, name: str = "elg") -> GalaxySurvey:
-    pz = jnp.exp(-0.5 * ((g.z - 1.2) / 0.45) ** 2)
-    alpha = jnp.full(g.Nz, 1.8) if with_alpha else None
-    if with_dndz:
-        return GalaxySurvey.from_grid(g, dndz_per_deg2=250.0 * pz, mag_alpha=alpha, name=name)
-    return GalaxySurvey.from_grid(g, pz=pz, mag_alpha=alpha, name=name)
-
-
+    pz, alpha = jnp.exp(-0.5 * ((g.z - 1.2) / 0.45) ** 2), (jnp.full(g.Nz, 1.8) if with_alpha else None)
+    return GalaxySurvey.from_grid(g, dndz_per_deg2=250.0 * pz, mag_alpha=alpha, name=name) if with_dndz else GalaxySurvey.from_grid(g, pz=pz, mag_alpha=alpha, name=name)
 def _make_occ(g: CosmologyGrid, *, strict: bool = True, scale: float = 1.0) -> HODOccupation:
     ncen = jnp.clip(scale * 0.1 * jnp.exp(-0.5 * ((g.log10Mh - 12.0) / 0.6) ** 2), 0.0, 1.0)
     nsat_cond = scale * 0.3 * jnp.maximum(0.0, g.Mh / 1e13) ** 0.7
-    nsat = ncen * nsat_cond if strict else nsat_cond
-    ones_z = jnp.ones((1, g.Nz), dtype=_F64)
+    nsat, ones_z = (ncen * nsat_cond if strict else nsat_cond), jnp.ones((1, g.Nz), dtype=_F64)
     return HODOccupation(ncen=ncen[:, None] * ones_z, nsat=nsat[:, None] * ones_z, nsat_cond=nsat_cond[:, None] * ones_z, strict_conformity=strict)
-
-
 def _make_emissivity(g: CosmologyGrid, freqs: tuple[float, ...] = (353.0, 545.0), scale: float = 1.0) -> CIBEmissivity:
     n_nu, n_m, n_z = len(freqs), g.NMh, g.Nz
-    base_m = jnp.exp(-0.5 * ((g.log10Mh - 12.2) / 0.8) ** 2)
-    dj_c = scale * jnp.arange(1, n_nu + 1, dtype=_F64)[:, None, None] * base_m[None, :, None] * (1.0 + 0.1 * g.z)[None, None, :]
+    dj_c = scale * jnp.arange(1, n_nu + 1, dtype=_F64)[:, None, None] * jnp.exp(-0.5 * ((g.log10Mh - 12.2) / 0.8) ** 2)[None, :, None] * (1.0 + 0.1 * g.z)[None, None, :]
     sfr = jnp.ones((n_m, n_z), dtype=_F64)
     return CIBEmissivity(dj_cen=dj_c, dj_sub=0.25 * dj_c, snu=jnp.ones((n_nu, n_z), dtype=_F64), sfr_cen=sfr, sfr_sub=0.25 * sfr, ncen_ir=sfr, nu_eff_ghz=freqs, kennicutt_k=1e-10, use_little_h=g.use_little_h)
-
-
 @pytest.fixture(scope="module")
 def lens_grid(synthetic_grid: CosmologyGrid) -> CosmologyGrid:
-    pk_nl = synthetic_grid.pk_grid * (1.0 + 0.25 * (synthetic_grid.k[:, None] / synthetic_grid.k.max()))
-    return CosmologyGrid.from_arrays(**_gkw(synthetic_grid, chi_star=13870.5, pk_nl_grid=pk_nl))
-
+    return CosmologyGrid.from_arrays(**_gkw(synthetic_grid, chi_star=13870.5, pk_nl_grid=synthetic_grid.pk_grid * (1.0 + 0.25 * (synthetic_grid.k[:, None] / synthetic_grid.k.max()))))
 @pytest.fixture(scope="module")
-def halo_struct(lens_grid: CosmologyGrid) -> HaloStructure:
-    return compute_halo_structure(lens_grid)
+def halo_struct(lens_grid: CosmologyGrid) -> HaloStructure: return compute_halo_structure(lens_grid)
 
 
 # 1. Public exports, lazy re-exports & package hygiene
@@ -117,6 +100,7 @@ def test_exports_lazy_reexports_and_hygiene() -> None:
     assert VALID_MATTER_MODELS == ("halo_model", "halofit")
     for name in ("GalaxySurvey", "GalaxyWindows", "galaxy_windows"):
         assert getattr(_windows_mod, name) is getattr(_surveys_mod, name)
+        assert name in _windows_mod.__all__ and name in dir(_windows_mod)
     with pytest.raises(AttributeError, match="no attribute"):
         _ = getattr(_windows_mod, "nonexistent_m4_attr")
     py_files = sorted((_REPO_ROOT / "src" / "galCIB" / "tracers").rglob("*.py")) + [
@@ -135,7 +119,7 @@ def test_exports_lazy_reexports_and_hygiene() -> None:
 
 
 # 2. Cosmology pk_nl_grid, lazy compute_pk_nl, validation & immutability
-def test_cosmology_pk_nl_and_immutability() -> None:
+def test_cosmology_pk_nl_and_immutability(tmp_path: Path) -> None:
     zs, ks, mh = np.linspace(0.1, 1.5, 5), np.logspace(-2, 0.5, 8), np.logspace(11, 14, 6)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
@@ -150,9 +134,15 @@ def test_cosmology_pk_nl_and_immutability() -> None:
         (lambda: Cosmology(zs, ks, mh, halofit_version="not_a_model"), r"Unknown halofit_version"),
         (lambda: c_lin.compute_pk_nl(halofit_version="not_a_model"), r"Unknown halofit_version"),
     ])
+    c_lin.save_grids(str(tmp_path / "lin.npz"))
+    assert Cosmology.load_grids(str(tmp_path / "lin.npz")).pk_nl_grid is None
     pk_nl_lazy = c_lin.compute_pk_nl(halofit_version="mead2020")
     assert pk_nl_lazy.shape == (len(ks), len(zs)) and pk_nl_lazy.dtype == np.float64
     assert np.all(np.isfinite(pk_nl_lazy)) and np.all(pk_nl_lazy > 0.0) and c_lin.get_pk_nl_grid() is pk_nl_lazy
+    c_lin.save_grids(str(tmp_path / "nl.npz"))
+    loaded_nl = Cosmology.load_grids(str(tmp_path / "nl.npz"))
+    assert loaded_nl.pk_nl_grid is not None and loaded_nl.halofit_version == "mead2020"
+    _eq(loaded_nl.pk_nl_grid, pk_nl_lazy)
     _ac(pk_nl_lazy, c_nl_init.pk_nl_grid, rtol=1e-13)
     assert c_lin.camb_results is res_ref and c_lin.camb_params is pars_ref
     assert c_lin.camb_pk_scale == scale_ref and c_lin.camb_params.NonLinear == nl_mode_ref
@@ -173,14 +163,19 @@ def test_cosmology_grid_pk_nl_overrides_and_pytree(synthetic_grid: CosmologyGrid
     g = CosmologyGrid.from_arrays(**_gkw(synthetic_grid, pk_nl_grid=pk_nl))
     assert g.pk_nl_mpc3 is not None and g.pk_nl_mpc3.dtype == _F64
     _eq(g.pk_nl_mpc3, pk_nl)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        g_h = g.with_overrides(**_hf(g, to_h=True))
-        g_h70 = g.with_overrides(**_hf(g, to_h=True, H0=70.0))
+    g_h, ws_h = _cap(lambda: g.with_overrides(**_hf(g, to_h=True)))
+    assert not any("stale pk_nl_grid" in str(w.message) for w in ws_h)
+    g_h70, ws_h70 = _cap(lambda: g.with_overrides(**_hf(g, to_h=True, H0=70.0)))
+    assert g_h70.pk_nl_grid is None and any("stale pk_nl_grid" in str(w.message) for w in ws_h70)
+    g_pk2, ws_pk2 = _cap(lambda: g.with_overrides(pk_grid=2.0 * g.pk_grid))
+    assert g_pk2.pk_nl_grid is None and any("stale pk_nl_grid" in str(w.message) for w in ws_pk2)
+    g_k3, ws_k3 = _cap(lambda: g.with_overrides(k=g.k[:3], pk_grid=g.pk_grid[:3], pk_cb_grid=g.pk_cb_grid[:3], dlnpk_dlnk=g.dlnpk_dlnk[:3]))
+    assert g_k3.pk_nl_grid is None and any("stale pk_nl_grid" in str(w.message) for w in ws_k3)
     _ac(g_h.pk_nl_grid, pk_nl * float(g.h) ** 3, rtol=1e-14)
     _ac(g_h.pk_nl_mpc3, pk_nl, rtol=1e-14)
-    _ac(g_h70.pk_nl_grid, pk_nl * 0.7**3, rtol=1e-14)
     _ac(g_h.with_overrides(**_hf(g_h, to_h=False)).pk_nl_grid, pk_nl, rtol=1e-14)
+    with pytest.raises(ValueError, match="pk_nl_grid"):
+        CMBLensingTracer.from_grid(g_pk2.with_overrides(chi_star=13870.5), matter_model="halofit")
     ch, aux = g.tree_flatten()
     assert len(ch) == 31 and ch[30] is not None and len(jax.tree_util.tree_leaves(g)) == 30
     _eq(CosmologyGrid.tree_unflatten(aux, ch).pk_nl_grid, pk_nl)
@@ -197,11 +192,12 @@ def test_cosmology_grid_pk_nl_overrides_and_pytree(synthetic_grid: CosmologyGrid
 # 4. TracerHaloKernel invariants, error paths & pytree round-trip
 def test_tracer_halo_kernel_contracts_and_pytree() -> None:
     wc, ws, us = jnp.ones((2, 4, 3), dtype=_F64), 0.5 * jnp.ones((2, 4, 3), dtype=_F64), jnp.ones((5, 4, 3), dtype=_F64)
-    k_disc = TracerHaloKernel(kind="discrete", w_cen=wc, w_sat=ws, u_sat=us)
+    k_disc = TracerHaloKernel(kind="discrete", w_cen=wc, w_sat=ws, u_sat=us, structure_use_cb=True)
     k_disc1 = TracerHaloKernel(kind="discrete", w_cen=wc[:1], w_sat=ws[:1], u_sat=us, w_cs_1h=wc[:1], w_ss_1h=ws[:1])
-    k_cont = TracerHaloKernel(kind="continuous", u_cont=jnp.ones((1, 5, 4, 3), dtype=_F64), i2h_counterterm=jnp.zeros((1, 3), dtype=_F64))
+    k_cont = TracerHaloKernel(kind="continuous", u_cont=jnp.ones((1, 5, 4, 3), dtype=_F64), i2h_counterterm=jnp.zeros((1, 3), dtype=_F64), structure_use_cb=False)
     k_nl = TracerHaloKernel(kind="nonlinear_field", pk_nl=jnp.ones((5, 3), dtype=_F64))
     assert (k_disc.n_channels, k_disc1.n_channels, k_cont.n_channels, k_nl.n_channels) == (2, 1, 1, 1)
+    _raises(TypeError, [(lambda: TracerHaloKernel(kind="nonlinear_field", pk_nl=jnp.ones((5, 3)), structure_use_cb=1), r"structure_use_cb must be a bool")])  # type: ignore[arg-type]
     _raises(ValueError, [
         (lambda: TracerHaloKernel(kind="bogus"), r"kind must be one of"),
         (lambda: TracerHaloKernel(kind="discrete", w_cen=wc, w_sat=ws), r"requires w_cen"),
@@ -221,10 +217,10 @@ def test_tracer_halo_kernel_contracts_and_pytree() -> None:
     ])
     for k in (k_disc, k_disc1, k_cont, k_nl):
         ch, aux = k.tree_flatten()
-        assert len(ch) == 8 and aux == (k.kind,)
+        assert len(ch) == 8 and aux == (k.kind, k.structure_use_cb)
         assert TracerHaloKernel.tree_unflatten(aux, tuple(object() for _ in range(8))).kind == k.kind
         sd = jax.eval_shape(lambda x: x, k)
-        assert sd.kind == k.kind and sd.n_channels == k.n_channels
+        assert sd.kind == k.kind and sd.n_channels == k.n_channels and sd.structure_use_cb == k.structure_use_cb
 
 
 # 5. GalaxyTracer contracts, normalization modes & magnification pairing
@@ -249,13 +245,14 @@ def test_galaxy_tracer_contracts_and_normalization(lens_grid: CosmologyGrid, hal
     tr_mod = GalaxyTracer.from_model(g, st, surv, hod="DESI-ELG", profile="nfw", shot_noise=12.5)
     assert isinstance(tr_mod, Tracer) and tr_mod.use_cb is st.use_cb and tr_mod.shot_noise is not None
     assert tr_mod.shot_noise.shape == () and tr_mod.shot_noise.dtype == _F64
-    mu_tr = tr.magnification_tracer(g, structure=st)
+    assert tr_mod.u_sat is tr_mod.halo_kernel.u_sat and len(tr_mod.tree_flatten()[0]) == 6
+    mu_tr = tr.magnification_tracer(g)
     assert isinstance(mu_tr, MagnificationTracer) and mu_tr.name == f"{tr.name}_mu" and mu_tr.matter_model == "halofit"
     _eq(mu_tr.W_mu, tr.W_mu)
     tr_nomag = GalaxyTracer.from_occupation(g, surv_nomag, occ_s, u)
     assert not tr_nomag.has_magnification
     with pytest.raises(ValueError, match="no magnification kernel W_mu"):
-        tr_nomag.magnification_tracer(g, structure=st)
+        tr_nomag.magnification_tracer(g)
 
 
 # 6. GalaxyTracer error paths
@@ -290,7 +287,7 @@ def test_cib_tracer_contracts_and_from_model(lens_grid: CosmologyGrid, halo_stru
         sfr_params=sfr_p, profile="nfw", emissivity_kwargs={"use_cb": False}, color_correction="planck",
     )
     assert isinstance(tr_mod, Tracer) and tr_mod.n_channels == 2 and tr_mod.W.shape == (2, g.Nz)
-    assert tr_mod.use_cb is False
+    assert tr_mod.use_cb is False and tr_mod.u_sat is tr_mod.halo_kernel.u_sat and len(tr_mod.tree_flatten()[0]) == 6
 
 
 # 8. CIBTracer color corrections, shot noise & error paths
@@ -363,15 +360,18 @@ def test_lensing_tracers_and_contractions_errors(
         (lambda: MagnificationTracer.from_survey(g, "bad", structure=st), r"GalaxySurvey"),  # type: ignore[arg-type]
     ])
     _raises(ValueError, [
-        (lambda: MagnificationTracer.from_window(g, w[:2], structure=st), r"W_mu must have shape"),
-        (lambda: MagnificationTracer.from_window(g, w, structure=st, matter_model="linear"), r"matter_model must be one of"),
-        (lambda: MagnificationTracer.from_window(g, w, structure=st, matter_model="unknown"), r"matter_model must be one of"),
+        (lambda: MagnificationTracer.from_window(g, w[:2]), r"W_mu must have shape"),
+        (lambda: MagnificationTracer.from_window(g, w, matter_model="linear"), r"matter_model must be one of"),
+        (lambda: MagnificationTracer.from_window(g, w, matter_model="unknown"), r"matter_model must be one of"),
+        (lambda: MagnificationTracer.from_window(g, w, structure=st, matter_model="halofit"), r"does not use 'structure' or 'u_m'"),
+        (lambda: MagnificationTracer.from_window(g, w, u_m=jnp.ones((g.Nk, g.NMh, g.Nz)), matter_model="halofit"), r"does not use 'structure' or 'u_m'"),
+        (lambda: MagnificationTracer.from_window(g, w, structure=st, matter_model="halo_model", pk_nl=g.pk_nl_grid), r"does not accept 'pk_nl'"),
         (lambda: MagnificationTracer.from_window(synthetic_grid, w, matter_model="halofit"), r"pk_nl_grid"),
         (lambda: MagnificationTracer.from_window(g, w, matter_model="halo_model"), r"requires a HaloStructure"),
         (lambda: MagnificationTracer.from_window(g, w, structure=st, matter_model="halo_model", u_m=jnp.ones((2, 2, 2))), r"u_m must have shape"),
         (lambda: MagnificationTracer.from_window(g, w, matter_model="halofit", pk_nl=jnp.ones((2, 2))), r"pk_nl must have shape"),
         (lambda: MagnificationTracer.from_window(g, w, matter_model="halofit", pk_nl=jnp.zeros_like(g.pk_nl_grid)), r"strictly positive"),
-        (lambda: MagnificationTracer.from_survey(g, _make_survey(g, with_alpha=False), structure=st), r"no mag_alpha"),
+        (lambda: MagnificationTracer.from_survey(g, _make_survey(g, with_alpha=False)), r"no mag_alpha"),
         (lambda: CMBLensingTracer.from_grid(synthetic_grid, matter_model="halofit"), r"chi_star"),
         (lambda: CMBLensingTracer.from_grid(g, matter_model="linear"), r"matter_model must be one of"),
     ])
@@ -379,10 +379,15 @@ def test_lensing_tracers_and_contractions_errors(
     g_tr = GalaxyTracer.from_occupation(g, _make_survey(g), _make_occ(g), _make_u_sat(g))
     bad_g = g.with_overrides(k=g.k[:3], pk_grid=g.pk_grid[:3], pk_cb_grid=g.pk_cb_grid[:3], dlnpk_dlnk=g.dlnpk_dlnk[:3], pk_nl_grid=g.pk_nl_grid[:3])
     bad_st = HaloStructure(r_delta=st.r_delta, c=st.c, r_s=st.r_s, nu=st.nu, b_h=st.b_h[:2], use_cb=st.use_cb)
+    flip_st = HaloStructure(r_delta=st.r_delta, c=st.c, r_s=st.r_s, nu=st.nu, b_h=st.b_h, use_cb=not st.use_cb)
     _raises(ValueError, [
+        (lambda: tracer_two_halo_integral(g, st, k_hf), r"undefined for nonlinear_field"),
+        (lambda: tracer_one_halo_auto_power(g, k_hf), r"undefined for nonlinear_field"),
         (lambda: tracer_two_halo_integral(synthetic_grid_h, st, k_hf), r"Unit-basis mismatch"),
         (lambda: tracer_one_halo_auto_power(synthetic_grid_h, k_hf), r"Unit-basis mismatch"),
         (lambda: tracer_two_halo_integral(g, bad_st, k_hm), r"HaloStructure.b_h shape"),
+        (lambda: tracer_two_halo_integral(g, flip_st, g_tr), r"structure_use_cb"),
+        (lambda: tracer_two_halo_integral(g, flip_st, k_hm), r"structure_use_cb"),
         (lambda: tracer_two_halo_integral(bad_g, st, g_tr), r"u_sat shape"),
         (lambda: tracer_one_halo_auto_power(bad_g, k_hm), r"u_cont"),
         (lambda: tracer_one_halo_auto_power(bad_g, k_hf), r"pk_nl shape"),
@@ -411,34 +416,32 @@ def test_all_tracers_pytree_and_eval_shape(lens_grid: CosmologyGrid, halo_struct
         assert sd.W.shape == tr.W.shape and sd.W.dtype == _F64 and sd.kind == tr.kind
         with pytest.raises(FrozenInstanceError):
             tr.name = "mutated"  # type: ignore[misc]
-
-
 # 12. jax.jit / jax.vmap parity (rtol=1e-13) & compile stability across all 4 tracers
 def test_all_tracers_jit_vmap_parity_and_compile_stability(lens_grid: CosmologyGrid, halo_struct: HaloStructure) -> None:
     g, st, u, w = lens_grid, halo_struct, _make_u_sat(lens_grid), jnp.linspace(0.0, 1e-4, lens_grid.Nz, dtype=_F64)
     surv, occ, em = _make_survey(g), _make_occ(g), _make_emissivity(g)
-    g_tr, c_tr = _JIT_G_BUILD(g, surv, occ, u), _JIT_C_BUILD(g, em, u)
-    m_hm, m_hf, k_hm, k_hf = _JIT_M_HM(g, st, w), _JIT_M_HF(g, w), _JIT_K_HM(g, st), _JIT_K_HF(g)
+    g_tr, c_tr, m_hm, m_hf, k_hm, k_hf = _JIT_G_BUILD(g, surv, occ, u), _JIT_C_BUILD(g, em, u), _JIT_M_HM(g, st, w), _JIT_M_HF(g, w), _JIT_K_HM(g, st), _JIT_K_HF(g)
     _ac(g_tr.W, GalaxyTracer.from_occupation(g, surv, occ, u, normalize_to_dndz=True).W, rtol=1e-13)
     _ac(c_tr.W, CIBTracer.from_emissivity(g, em, u, color_correction="planck").W, rtol=1e-13)
     _ac(m_hm.W, MagnificationTracer.from_window(g, w, structure=st, matter_model="halo_model").W, rtol=1e-13)
+    _ac(m_hf.halo_kernel.pk_nl, g.pk_nl_grid, rtol=1e-13)
     _ac(k_hf.W, CMBLensingTracer.from_grid(g, matter_model="halofit").W, rtol=1e-13)
-    for tr in (g_tr, c_tr, m_hm, m_hf, k_hm, k_hf):
-        i2h_e, i2h_j = tracer_two_halo_integral(g, st, tr), _JIT_I2H(g, st, tr)
-        p1h_e, p1h_j = tracer_one_halo_auto_power(g, tr), _JIT_P1H(g, tr)
-        assert i2h_j.shape == (tr.n_channels, g.Nk, g.Nz) and i2h_j.dtype == _F64
-        assert p1h_j.shape == (tr.n_channels, tr.n_channels, g.Nk, g.Nz) and p1h_j.dtype == _F64
+    _ac(k_hf.halo_kernel.pk_nl, g.pk_nl_grid, rtol=1e-13)
+    for tr in (g_tr, c_tr, m_hm, k_hm):
+        i2h_e, i2h_j, p1h_e, p1h_j = tracer_two_halo_integral(g, st, tr), _JIT_I2H(g, st, tr), tracer_one_halo_auto_power(g, tr), _JIT_P1H(g, tr)
+        assert i2h_j.shape == (tr.n_channels, g.Nk, g.Nz) and i2h_j.dtype == _F64 and p1h_j.shape == (tr.n_channels, tr.n_channels, g.Nk, g.Nz) and p1h_j.dtype == _F64
         _ac(i2h_j, i2h_e, rtol=1e-13, atol=1e-15)
         _ac(p1h_j, p1h_e, rtol=1e-13, atol=1e-15)
-    n_i2h, n_p1h = _JIT_I2H._cache_size(), _JIT_P1H._cache_size()
-    _ = _JIT_I2H(g, st, m_hm), _JIT_P1H(g, k_hm)
-    assert _JIT_I2H._cache_size() == n_i2h and _JIT_P1H._cache_size() == n_p1h
+    traces = [0]
+    _counted_i2h = jax.jit(lambda gg, ss, tt: (traces.append(1) or tracer_two_halo_integral(gg, ss, tt)))
+    _ = _counted_i2h(g, st, m_hm), _counted_i2h(g, st, MagnificationTracer.from_window(g, 2.0 * w, structure=st, matter_model="halo_model"))
+    assert len(traces) == 2
     occs = jax.tree_util.tree_map(lambda a, b: jnp.stack([a, b]), _make_occ(g, scale=0.8), _make_occ(g, scale=1.3))
     ems = jax.tree_util.tree_map(lambda a, b: jnp.stack([a, b]), _make_emissivity(g, scale=0.7), _make_emissivity(g, scale=1.4))
     ws, pks = jnp.stack([w, 2.0 * w]), jnp.stack([g.pk_nl_grid, 1.5 * g.pk_nl_grid])
-    gi_v, cp_v, mi_v, kp_v = _VMAP_G_I2H(g, st, surv, occs, u), _VMAP_C_P1H(g, ems, u), _VMAP_M_I2H(g, st, ws), _VMAP_K_P1H(g, pks)
+    gi_v, cp_v, mi_v, kp_v = _VMAP_G_I2H(g, st, surv, occs, u), _VMAP_C_P1H(g, ems, u), _VMAP_M_I2H(g, st, ws), _VMAP_K_PKNL(g, pks)
     for i, sc_g, sc_c in ((0, 0.8, 0.7), (1, 1.3, 1.4)):
         _ac(gi_v[i], tracer_two_halo_integral(g, st, GalaxyTracer.from_occupation(g, surv, _make_occ(g, scale=sc_g), u, normalize_to_dndz=True)), rtol=1e-13, atol=1e-15)
         _ac(cp_v[i], tracer_one_halo_auto_power(g, CIBTracer.from_emissivity(g, _make_emissivity(g, scale=sc_c), u)), rtol=1e-13, atol=1e-15)
         _ac(mi_v[i], tracer_two_halo_integral(g, st, MagnificationTracer.from_window(g, ws[i], structure=st, matter_model="halo_model")), rtol=1e-13, atol=1e-15)
-        _ac(kp_v[i], tracer_one_halo_auto_power(g, CMBLensingTracer.from_grid(g, matter_model="halofit", pk_nl=pks[i])), rtol=1e-13, atol=1e-15)
+        _ac(kp_v[i], pks[i], rtol=1e-13, atol=1e-15)

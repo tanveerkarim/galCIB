@@ -63,7 +63,12 @@ def camb_grid_mnu_h(camb_cosmo_mnu: Cosmology) -> CosmologyGrid:
 def camb_cosmo_massless() -> Cosmology:
     """Legacy massless Planck18 Cosmology (use_little_h=False) for parity tests."""
     return Cosmology(
-        _Z_CAMB, _K_CAMB, _MH_CAMB, preset="planck18_massless", use_little_h=False
+        _Z_CAMB,
+        _K_CAMB,
+        _MH_CAMB,
+        preset="planck18_massless",
+        use_little_h=False,
+        compute_pk_nl=False,
     )
 
 

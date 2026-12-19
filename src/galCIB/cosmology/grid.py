@@ -606,16 +606,46 @@ class CosmologyGrid:
         else:
             chi_star_val = self.chi_star
 
-        if (
-            eff_use_little_h != self.use_little_h
-            and "pk_nl_grid" not in kwargs
-            and self.pk_nl_grid is not None
-        ):
-            if eff_use_little_h:
-                new_h = jnp.asarray(kwargs.get("H0", self.H0), dtype=jnp.float64) / 100.0
-                pk_nl_val: Array | None = self.pk_nl_grid * (new_h * new_h * new_h)
+        _pk_nl_invalidating = frozenset(
+            {"k", "z", "pk_grid", "pk_cb_grid", "H0", "Om0", "mnu"}
+        )
+        _pk_nl_cosmo = frozenset({"z", "H0", "Om0", "mnu"})
+        if "pk_nl_grid" not in kwargs and self.pk_nl_grid is not None:
+            if eff_use_little_h == self.use_little_h:
+                hit = sorted(_pk_nl_invalidating.intersection(kwargs))
+                if hit:
+                    warnings.warn(
+                        f"Dropping stale pk_nl_grid in CosmologyGrid.with_overrides "
+                        f"because {hit} changed without passing pk_nl_grid.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    pk_nl_val: Array | None = None
+                else:
+                    pk_nl_val = self.pk_nl_grid
             else:
-                pk_nl_val = self.pk_nl_grid / (self.h * self.h * self.h)
+                k_shape_chg = (
+                    "k" in kwargs
+                    and jnp.asarray(kwargs["k"]).shape != self.k.shape
+                )
+                pk_shape_chg = (
+                    "pk_grid" in kwargs
+                    and jnp.asarray(kwargs["pk_grid"]).shape != self.pk_grid.shape
+                )
+                hit_cosmo = sorted(_pk_nl_cosmo.intersection(kwargs))
+                if hit_cosmo or k_shape_chg or pk_shape_chg:
+                    warnings.warn(
+                        "Dropping stale pk_nl_grid in CosmologyGrid.with_overrides "
+                        "because cosmology or grid shapes changed without passing pk_nl_grid.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    pk_nl_val = None
+                elif eff_use_little_h:
+                    new_h = jnp.asarray(kwargs.get("H0", self.H0), dtype=jnp.float64) / 100.0
+                    pk_nl_val = self.pk_nl_grid * (new_h * new_h * new_h)
+                else:
+                    pk_nl_val = self.pk_nl_grid / (self.h * self.h * self.h)
         else:
             pk_nl_val = self.pk_nl_grid
 

@@ -158,4 +158,10 @@ All four CIB legacy discrepancies (§3.2 items #1–#4) are resolved in pure JAX
    - **Unit 3 (`powerspectra`) 2-halo linear $P(k, z)$ pairing under massive neutrinos ($\sum m_\nu > 0$):**
      - `use_cb=True × use_cb=True` ($gg, gI, II$) $\to P_{cb}^{\rm lin}$
      - `use_cb=False × use_cb=False` ($\mu\mu, \kappa\kappa, \mu\kappa$) $\to P_{mm}^{\rm lin}$ (or `pk_nl` under `halofit`)
-     - `use_cb=True × use_cb=False` ($g\mu, I\mu, g\kappa, I\kappa$) $\to \sqrt{P_{cb}^{\rm lin}\,P_{mm}^{\rm lin}}$ (matches exact $P_{cb,m} \approx (1 - f_\nu) P_{cb}$ to `< 0.01%` and preserves exact Cauchy–Schwarz).
+     - `use_cb=True × use_cb=False` ($g\mu, I\mu, g\kappa, I\kappa$) under `matter_model="halo_model"` $\to \sqrt{P_{cb}^{\rm lin}\,P_{mm}^{\rm lin}}$ (matches exact $P_{cb,m} \approx (1 - f_\nu) P_{cb}$ to `< 0.01%` and preserves exact Cauchy–Schwarz).
+   - **Unit 3 `halofit` (`nonlinear_field`) cross-spectrum recipe (Tanveer Option `(ii-clean)` — Claude Round 1 `F1`):**
+     - `halofit × halofit` ($\mu\mu, \kappa\kappa, \mu\kappa$) $\to P_{mm}^{\rm nl}(k, z)$ (CAMB `mead2020`).
+     - `discrete × halofit` ($g\mu, I\mu, g\kappa, I\kappa$) $\to P_{Xm}(k, z) = b_{\rm eff}^X(z)\,\sqrt{P_{cb}^{\rm lin}/P_{mm}^{\rm lin}}\,P_{mm}^{\rm nl}(k, z)$ with **no separate 1-halo term** (avoids double-counting the 1h/nonlinear boost and avoids mixing HMCode2020 and halo-model DM; users needing full 1h+2h $C_{I\kappa}$/$C_{g\kappa}$ use `matter_model="halo_model"`).
+     - Unit 2's `tracer_two_halo_integral` and `tracer_one_halo_auto_power` raise `ValueError` on `kind == "nonlinear_field"` so no caller can silently consume neutral elements.
+3. **CIB color-correction default (Tanveer Option `(A)` — Claude Round 1 `F8`):**
+   - `CIBTracer(..., color_correction=None)` remains opt-in (safe for non-Planck bands and unshifted legacy parity); pass `color_correction="planck"` (or explicit positive factors) to activate Planck HFI color corrections together with `color_correct_shot_noise=True`.

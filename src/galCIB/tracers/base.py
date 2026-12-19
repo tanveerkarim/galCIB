@@ -52,6 +52,9 @@ class TracerHaloKernel:
             ``(Nch, Nz)`` (continuous; restores ``I_m(k -> 0, z) = 1``).
         pk_nl: Nonlinear total-matter power spectrum ``P_mm^nl(k, z)``
             ``(Nk, Nz)`` (``nonlinear_field``).
+        structure_use_cb: Optional build-time ``HaloStructure.use_cb`` convention
+            (static aux metadata) validated by :func:`tracer_two_halo_integral`
+            to catch mismatched halo-bias structures.
     """
 
     kind: str
@@ -63,12 +66,20 @@ class TracerHaloKernel:
     u_cont: Array | None = None
     i2h_counterterm: Array | None = None
     pk_nl: Array | None = None
+    structure_use_cb: bool | None = None
 
     def __post_init__(self) -> None:
         if self.kind not in VALID_TRACER_KINDS:
             raise ValueError(
                 f"TracerHaloKernel.kind must be one of {VALID_TRACER_KINDS}, "
                 f"got {self.kind!r}."
+            )
+        if self.structure_use_cb is not None and not isinstance(
+            self.structure_use_cb, bool
+        ):
+            raise TypeError(
+                "structure_use_cb must be a bool or None, "
+                f"got {self.structure_use_cb!r}."
             )
         if self.kind == "discrete":
             if self.w_cen is None or self.w_sat is None or self.u_sat is None:
@@ -164,7 +175,9 @@ class TracerHaloKernel:
             return int(self.u_cont.shape[-4])
         return 1
 
-    def tree_flatten(self) -> tuple[tuple[Array | None, ...], tuple[str]]:
+    def tree_flatten(
+        self,
+    ) -> tuple[tuple[Array | None, ...], tuple[str, bool | None]]:
         children = (
             self.w_cen,
             self.w_sat,
@@ -175,17 +188,18 @@ class TracerHaloKernel:
             self.i2h_counterterm,
             self.pk_nl,
         )
-        return children, (self.kind,)
+        return children, (self.kind, self.structure_use_cb)
 
     @classmethod
     def tree_unflatten(
         cls,
-        aux: tuple[str],
+        aux: tuple[str, bool | None],
         children: tuple[Array | None, ...],
     ) -> "TracerHaloKernel":
         # Bypass __post_init__ so JAX sentinel/eval_shape/vmap transforms succeed.
         obj = object.__new__(cls)
         object.__setattr__(obj, "kind", aux[0])
+        object.__setattr__(obj, "structure_use_cb", aux[1])
         object.__setattr__(obj, "w_cen", children[0])
         object.__setattr__(obj, "w_sat", children[1])
         object.__setattr__(obj, "u_sat", children[2])
@@ -294,20 +308,33 @@ def tracer_two_halo_integral(
     ``0..Nnu-1`` for CIB frequencies). ``A_X`` is ``0`` for discrete tracers and
     equals the unresolved low-mass bias counterterm for ``halo_model`` matter.
 
-    Returns ``ones((1, Nk, Nz))`` for ``nonlinear_field`` tracers (where
-    ``P_mm^nl`` carries the full nonlinear matter spectrum directly). Guards
+    Raises ``ValueError`` for ``nonlinear_field`` (``matter_model="halofit"``)
+    tracers, which carry ``P_mm^nl(k, z)`` directly in
+    ``tracer.halo_kernel.pk_nl`` rather than a 2-halo mass integral (use
+    ``matter_model="halo_model"`` for 1h+2h halo integrals). Guards
     non-finite inputs/intermediates with ``stop_gradient`` + double-``jnp.where``
     so invalid slices return ``NaN`` without leaking VJP cotangents into valid
     siblings.
     """
     kernel = _validate_tracer_grid(grid, tracer)
     if kernel.kind == "nonlinear_field":
-        return jnp.ones((1, grid.Nk, grid.Nz), dtype=jnp.float64)
+        raise ValueError(
+            f"tracer_two_halo_integral is undefined for nonlinear_field tracer "
+            f"{tracer.name!r} (matter_model='halofit'). Consume "
+            f"tracer.halo_kernel.pk_nl directly (or construct with "
+            f"matter_model='halo_model' for 1h+2h halo-model integrals)."
+        )
 
     if structure.b_h.shape != (grid.NMh, grid.Nz):
         raise ValueError(
             f"HaloStructure.b_h shape {structure.b_h.shape} does not match "
             f"grid (NMh, Nz)={(grid.NMh, grid.Nz)}."
+        )
+    if kernel.structure_use_cb is not None and structure.use_cb != kernel.structure_use_cb:
+        raise ValueError(
+            f"HaloStructure.use_cb={structure.use_cb} does not match tracer "
+            f"{tracer.name!r} build-time halo structure convention "
+            f"(structure_use_cb={kernel.structure_use_cb})."
         )
 
     hmf = jnp.asarray(grid.hmf_grid, dtype=jnp.float64)
@@ -397,11 +424,18 @@ def tracer_one_halo_auto_power(
       self-pairs).
     - Continuous (halo-model matter, future tSZ/kSZ):
       uses ``u_cont,a * u_cont,b``.
-    - ``nonlinear_field``: returns ``zeros((1, 1, Nk, Nz))``.
+    - ``nonlinear_field``: raises ``ValueError`` (consume
+      ``tracer.halo_kernel.pk_nl`` directly, or use
+      ``matter_model="halo_model"`` for 1h+2h halo-model integrals).
     """
     kernel = _validate_tracer_grid(grid, tracer)
     if kernel.kind == "nonlinear_field":
-        return jnp.zeros((1, 1, grid.Nk, grid.Nz), dtype=jnp.float64)
+        raise ValueError(
+            f"tracer_one_halo_auto_power is undefined for nonlinear_field tracer "
+            f"{tracer.name!r} (matter_model='halofit'). Consume "
+            f"tracer.halo_kernel.pk_nl directly (or construct with "
+            f"matter_model='halo_model' for 1h+2h halo-model integrals)."
+        )
 
     hmf = jnp.asarray(grid.hmf_grid, dtype=jnp.float64)
     wm = jnp.asarray(grid.w_log10Mh, dtype=jnp.float64)
@@ -443,7 +477,7 @@ def tracer_one_halo_auto_power(
                 | bad_z[None, None, None, :]
                 | (~jnp.isfinite(jax.lax.stop_gradient(out)))
             )
-            return jnp.where(bad_out, jnp.nan, jnp.where(bad_out, 0.0, out))
+            return jnp.where(bad_out, jnp.nan, out)
 
         wc = jnp.asarray(kernel.w_cen, dtype=jnp.float64)
         ws = jnp.asarray(kernel.w_sat, dtype=jnp.float64)
@@ -452,6 +486,9 @@ def tracer_one_halo_auto_power(
         safe_wc = jnp.where(bad_wc, 0.0, wc)
         safe_ws = jnp.where(bad_ws, 0.0, ws)
 
+        # Note: optimize=[(1, 2), (0, 1)] forms the 4D intermediate ws * a_u2
+        # without intermediate overflow masking (safe physically since
+        # |ws * a_u2| << 1.8e308 for all physical CIB emissivities).
         cs = jnp.einsum("amz,bmz,kmz->abkz", safe_wc, safe_ws, safe_au, optimize=[(1, 2), (0, 1)])
         ss = jnp.einsum("amz,bmz,kmz->abkz", safe_ws, safe_ws, safe_au2, optimize=[(1, 2), (0, 1)])
         out = cs + jnp.swapaxes(cs, 0, 1) + ss
@@ -464,7 +501,7 @@ def tracer_one_halo_auto_power(
             | bad_z[None, None, None, :]
             | (~jnp.isfinite(jax.lax.stop_gradient(out)))
         )
-        return jnp.where(bad_out, jnp.nan, jnp.where(bad_out, 0.0, out))
+        return jnp.where(bad_out, jnp.nan, out)
 
     # continuous
     assert kernel.u_cont is not None

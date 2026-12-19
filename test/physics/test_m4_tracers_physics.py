@@ -17,6 +17,7 @@ from dataclasses import replace
 import math
 import warnings
 
+import camb
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -39,6 +40,7 @@ from galCIB.tracers import (
     CIBTracer, CMBLensingTracer, GalaxySurvey, GalaxyTracer, MagnificationTracer,
     TracerHaloKernel, cib_geometric_window, tracer_one_halo_auto_power, tracer_two_halo_integral,
 )
+from galCIB.tracers.models import _safe_divide_norm
 
 enable_x64()
 
@@ -62,28 +64,14 @@ def camb_nl_pair() -> tuple[CosmologyGrid, CosmologyGrid, float]:
 
 def _struct_stub(g: CosmologyGrid, b_h: jax.Array | None = None) -> HaloStructure:
     ones = jnp.ones((g.NMh, g.Nz), dtype=jnp.float64)
-    bh = (0.8 + 0.35 * (g.log10Mh[:, None] - 10.0) + 0.25 * g.z[None, :]) if b_h is None else b_h
-    return HaloStructure(r_delta=ones, c=5.0 * ones, r_s=0.2 * ones, nu=ones, b_h=bh)
-
-
-def _synth_dndz(g: CosmologyGrid) -> jax.Array:
-    return 1500.0 * jnp.exp(-0.5 * ((g.z - 1.1) / 0.35) ** 2) + 50.0
-
-
+    return HaloStructure(r_delta=ones, c=5.0 * ones, r_s=0.2 * ones, nu=ones, b_h=(0.8 + 0.35 * (g.log10Mh[:, None] - 10.0) + 0.25 * g.z[None, :]) if b_h is None else b_h)
+def _synth_dndz(g: CosmologyGrid) -> jax.Array: return 1500.0 * jnp.exp(-0.5 * ((g.z - 1.1) / 0.35) ** 2) + 50.0
 def _build_gal_survey(g: CosmologyGrid, dndz: jax.Array | None = None, mag_alpha: float | None = 1.8) -> GalaxySurvey:
     return GalaxySurvey.from_grid(g, dndz_per_deg2=_synth_dndz(g) if dndz is None else dndz, mag_alpha=mag_alpha, name="elg")
-
-
 def _em_stub(g: CosmologyGrid, dc: jax.Array, ds: jax.Array) -> CIBEmissivity:
     n_nu, n_mh, n_z = dc.shape
-    return CIBEmissivity(
-        dj_cen=dc, dj_sub=ds, snu=jnp.ones((n_nu, n_z)), sfr_cen=jnp.ones((n_mh, n_z)),
-        sfr_sub=jnp.ones((n_mh, n_z)), ncen_ir=jnp.ones((n_mh, n_z)), use_little_h=g.use_little_h,
-    )
-
-
-def _limber_1h(g: CosmologyGrid, t, p1h: jax.Array) -> jax.Array:
-    return g.geom_factor * (t.W_2d[:, None, :] * t.W_2d[None, :, :]) * p1h[:, :, 0, :]
+    return CIBEmissivity(dj_cen=dc, dj_sub=ds, snu=jnp.ones((n_nu, n_z)), sfr_cen=jnp.ones((n_mh, n_z)), sfr_sub=jnp.ones((n_mh, n_z)), ncen_ir=jnp.ones((n_mh, n_z)), use_little_h=g.use_little_h)
+def _limber_1h(g: CosmologyGrid, t, p1h: jax.Array) -> jax.Array: return g.geom_factor * (t.W_2d[:, None, :] * t.W_2d[None, :, :]) * p1h[:, :, 0, :]
 
 
 # 1. Exact k -> 0 (u = 1) and finite k_min bias limits + Mead+2020 counterterm
@@ -112,8 +100,9 @@ def test_k_to_zero_u1_and_finite_kmin_bias_limits(camb_grid_mnu, planck_bandpass
     npt.assert_allclose(np.asarray(i_m[0, 1]), 1.0, rtol=1e-3, atol=0.0)
 
     ct = np.asarray(mag.halo_kernel.i2h_counterterm)[0]
-    assert np.all(ct > 0.1) and np.all(np.asarray(i_m[0, 0]) - ct < 0.9)
-    npt.assert_allclose((np.asarray(i_m[0, 0]) - ct) + ct, 1.0, rtol=1e-13, atol=0.0)
+    assert np.all((ct > 0.0) & (ct < 0.75))
+    pmm_2h_low = (np.asarray(i_m[0, 1]) ** 2) * np.asarray(camb_grid_mnu.pk_grid[0])
+    npt.assert_allclose(pmm_2h_low, np.asarray(camb_grid_mnu.pk_grid[0]), rtol=2e-3, atol=0.0)
 
 
 # 2. GalaxyTracer strict_conformity vs False, Simpson parity & 1/nbar scaling
@@ -231,9 +220,20 @@ def test_camb_halofit_and_hmalpha_transition(camb_nl_pair):
     assert np.all(p_nl[k >= 1.0, 0] / p_lin[k >= 1.0, 0] > 5.0)
 
     for t in (MagnificationTracer.from_window(g, jnp.ones(g.Nz), matter_model="halofit"), CMBLensingTracer.from_grid(g, matter_model="halofit")):
-        npt.assert_allclose(np.asarray(_i2h_jit(g, st, t)), 1.0, rtol=1e-15, atol=0.0)
-        npt.assert_allclose(np.asarray(_p1h_jit(g, t)), 0.0, rtol=0.0, atol=0.0)
         npt.assert_allclose(np.asarray(t.halo_kernel.pk_nl), p_nl, rtol=1e-15, atol=0.0)
+        with pytest.raises(ValueError, match="nonlinear_field"):
+            tracer_two_halo_integral(g, st, t)
+    # Independent direct CAMB mead2020 oracle confirming delta_tot (not delta_nonu)
+    h2 = (float(g.H0) / 100.0) ** 2
+    p_c = camb.set_params(H0=float(g.H0), ombh2=0.04897 * h2, omch2=(0.30966 - 0.04897) * h2, mnu=float(g.mnu), num_massive_neutrinos=1, neutrino_hierarchy="degenerate", nnu=3.046, TCMB=2.7255, ns=0.9665, As=camb_nl_pair[2], WantTransfer=True, WantCls=False, NonLinear=camb.model.NonLinear_pk, NonLinearModel=camb.nonlinear.Halofit(halofit_version="mead2020"))
+    p_c.set_matter_power(redshifts=sorted([0.0, *map(float, _Z_NL)], reverse=True), kmax=max(float(_K_NL.max()) * 1.25, 20.0), silent=True)
+    res_c = camb.get_results(p_c)
+    ek = max(1.0e4, float(_K_NL.max()) * 2.0)
+    p_tot_ref = res_c.get_matter_power_interpolator(nonlinear=True, hubble_units=False, k_hunit=False, var1="delta_tot", var2="delta_tot", extrap_kmax=ek, return_z_k=False).P(_Z_NL, k).T
+    p_cb_ref = res_c.get_matter_power_interpolator(nonlinear=True, hubble_units=False, k_hunit=False, var1="delta_nonu", var2="delta_nonu", extrap_kmax=ek, return_z_k=False).P(_Z_NL, k).T
+    npt.assert_allclose(p_nl, p_tot_ref, rtol=1e-12, atol=0.0)
+    f_nu = float(g.Onu0 / g.Om0)
+    assert np.all(p_nl[k >= 1.0, 0] / p_cb_ref[k >= 1.0, 0] < 1.0 - 0.5 * f_nu)
 
     mag_hm = MagnificationTracer.from_window(g, jnp.ones(g.Nz), structure=st, matter_model="halo_model", u_m=u)
     p1h = np.asarray(_p1h_jit(g, mag_hm))[0, 0]
@@ -331,6 +331,19 @@ def test_zero_support_bins_and_nan_vjp_isolation(synthetic_grid):
     assert np.all(np.isfinite(np.asarray(gm_b[0]))) and np.all(np.asarray(gm_b[0][:, 2]) == 0.0) and float(gm_b[1][0, 2]) == 0.0
     npt.assert_allclose(np.delete(np.asarray(gm_b[0]), 2, axis=1), np.delete(np.asarray(gm_c[0]), 2, axis=1), rtol=1e-14, atol=0.0)
 
+    # F3: sub-sqrt(tiny) denominators under jit+grad + floorless narrow-Gaussian n(z)
+    f_sq, g_sq = jax.jit(lambda n, d: _safe_divide_norm(n, d, square=True)), jax.jit(jax.grad(lambda d, n: _safe_divide_norm(n, d, square=True)))
+    for nv, dv in ((1e-170, 1e-160), (0.0, 1e-160), (0.0, 1e-200)):
+        assert float(f_sq(nv, dv)) == 0.0 and float(g_sq(dv, nv)) == 0.0
+    npt.assert_allclose(np.asarray(jax.jit(jax.grad(lambda d: jnp.nansum(_safe_divide_norm(jnp.array([1.0, 0.0]), d, square=True))))(jnp.array([1.0, 1e-160]))), [-2.0, 0.0], rtol=1e-14, atol=0.0)
+    surv_nar = GalaxySurvey.from_grid(g, dndz_per_deg2=1500.0 * jnp.exp(-0.5 * ((g.z - 0.5) / 0.05) ** 2), name="nar")
+    def _nar_loss(log10Mc, log10M0, Ac):
+        tr = GalaxyTracer.from_model(g, st, surv_nar, hod="GHOD", hod_params={**GHOD_HOD_SPEC.defaults(), "log10Mc": log10Mc, "log10M0": log10M0, "Ac": Ac}, strict_conformity=False, profile=u)
+        return jnp.sum(tr.W_g**2 * (tracer_two_halo_integral(g, st, tr)[0, 0] + tracer_one_halo_auto_power(g, tr)[0, 0, 0]))
+    gp = GHOD_HOD_SPEC.defaults()
+    nv, ng = jax.jit(jax.value_and_grad(_nar_loss, (0, 1, 2)))(jnp.float64(gp["log10Mc"]), jnp.float64(gp["log10M0"]), jnp.float64(gp["Ac"]))
+    assert np.isfinite(float(nv)) and all(np.isfinite(float(x)) for x in ng)
+
 
 # 8. jax.grad vs central FD: GalaxyTracer & CIBTracer + color-correction shot noise
 def test_ad_vs_fd_galaxy_and_cib_tracers(synthetic_grid, planck_bandpasses_512):
@@ -342,18 +355,13 @@ def test_ad_vs_fd_galaxy_and_cib_tracers(synthetic_grid, planck_bandpasses_512):
     def _g_clus(log10Mc, log10M0):
         tr = GalaxyTracer.from_model(g, st, surv, hod="DESI-ELG", hod_params={**DESI_ELG_HOD_SPEC.defaults(), "log10Mc": log10Mc, "log10M0": log10M0}, profile=u)
         return jnp.sum(w_kz * tracer_two_halo_integral(g, st, tr)[0]) + jnp.sum(w_kz * tracer_one_halo_auto_power(g, tr)[0, 0])
-    def _g_wmu(alpha):
-        return jnp.sum(GalaxyTracer.from_model(g, st, surv, hod="DESI-ELG", profile=u, mag_alpha=alpha).W_mu)
-    gp0 = DESI_ELG_HOD_SPEC.defaults()
-    ga = (jnp.float64(gp0["log10Mc"]), jnp.float64(gp0["log10M0"]))
+    def _g_wmu(alpha): return jnp.sum(GalaxyTracer.from_model(g, st, surv, hod="DESI-ELG", profile=u, mag_alpha=alpha).W_mu)
+    ga = (jnp.float64(DESI_ELG_HOD_SPEC.defaults()["log10Mc"]), jnp.float64(DESI_ELG_HOD_SPEC.defaults()["log10M0"]))
     g_ad = jax.jit(jax.grad(_g_clus, (0, 1)))(*ga)
     for i, nm in enumerate(("log10Mc", "log10M0")):
-        ap, am = list(ga), list(ga)
-        ap[i] += eps
-        am[i] -= eps
-        npt.assert_allclose(float(g_ad[i]), (float(_g_clus(*ap)) - float(_g_clus(*am))) / (2.0 * eps), rtol=1e-6, atol=1e-9, err_msg=nm)
+        fd = (float(_g_clus(*(ga[:i] + (ga[i] + eps,) + ga[i + 1 :]))) - float(_g_clus(*(ga[:i] + (ga[i] - eps,) + ga[i + 1 :])))) / (2.0 * eps)
+        npt.assert_allclose(float(g_ad[i]), fd, rtol=1e-6, atol=1e-9, err_msg=nm)
     npt.assert_allclose(float(jax.jit(jax.grad(_g_wmu))(1.8)), (float(_g_wmu(1.8 + eps)) - float(_g_wmu(1.8 - eps))) / (2.0 * eps), rtol=1e-6, atol=1e-12)
-
     def _c_od(log10Mpeak, eta_max, log10L0):
         tr = CIBTracer.from_model(g, st, planck_bandpasses_512, sfr_params={**M21_SFR_SPEC.defaults(), "log10Mpeak": log10Mpeak, "eta_max": eta_max}, sed_params={**Y23_SED_SPEC.defaults(), "log10L0": log10L0}, profile=u)
         return jnp.sum(w_kz[None] * tracer_two_halo_integral(g, st, tr)) + jnp.sum(w_kz[None, None] * tracer_one_halo_auto_power(g, tr))
@@ -363,12 +371,10 @@ def test_ad_vs_fd_galaxy_and_cib_tracers(synthetic_grid, planck_bandpasses_512):
     c_ad = jax.jit(jax.grad(_c_od, (0, 1, 2)))(*ca)
     npt.assert_allclose(float(c_ad[0]), (float(_c_od(ca[0] + eps, ca[1], ca[2])) - float(_c_od(ca[0] - eps, ca[1], ca[2]))) / (2.0 * eps), rtol=1e-6, atol=1e-9)
     assert abs(float(c_ad[1])) < 1e-12 and abs(float(c_ad[2])) < 1e-12
-    wc_ad = jax.jit(jax.grad(_c_wcib, (0, 1)))(ca[1], ca[2])
+    wc_ad, cw = jax.jit(jax.grad(_c_wcib, (0, 1)))(ca[1], ca[2]), ca[1:]
     for i, nm in enumerate(("eta_max", "log10L0")):
-        ap, am = list(ca[1:]), list(ca[1:])
-        ap[i] += eps
-        am[i] -= eps
-        npt.assert_allclose(float(wc_ad[i]), (float(_c_wcib(*ap)) - float(_c_wcib(*am))) / (2.0 * eps), rtol=1e-6, atol=1e-9, err_msg=nm)
+        fd = (float(_c_wcib(*(cw[:i] + (cw[i] + eps,) + cw[i + 1 :]))) - float(_c_wcib(*(cw[:i] + (cw[i] - eps,) + cw[i + 1 :])))) / (2.0 * eps)
+        npt.assert_allclose(float(wc_ad[i]), fd, rtol=1e-6, atol=1e-9, err_msg=nm)
 
     # Color correction shot-noise identity & jax.grad w.r.t. color_correction
     c_sig = jnp.array([[10.0, 4.0, 2.0], [4.0, 20.0, 7.0], [2.0, 7.0, 50.0]])

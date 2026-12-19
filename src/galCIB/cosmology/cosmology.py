@@ -884,21 +884,24 @@ class Cosmology:
         return CosmologyGrid.from_cosmology(self)
 
     def save_grids(self, filename: str) -> None:
-        """Save precomputed ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` grids to an ``.npz`` archive."""
-        np.savez(
-            filename,
-            pk=self.pk_grid,
-            pk_cb=self.pk_cb_grid,
-            dlnpk_dlnk=self.dlnpk_dlnk,
-            z=self.z,
-            k=self.k,
-            hmf=self.hmf_grid,
-            Mh=self.Mh,
-        )
+        """Save precomputed ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` (and optional ``pk_nl``) grids to an ``.npz`` archive."""
+        payload: dict[str, Any] = {
+            "pk": self.pk_grid,
+            "pk_cb": self.pk_cb_grid,
+            "dlnpk_dlnk": self.dlnpk_dlnk,
+            "z": self.z,
+            "k": self.k,
+            "hmf": self.hmf_grid,
+            "Mh": self.Mh,
+        }
+        if self.pk_nl_grid is not None:
+            payload["pk_nl"] = self.pk_nl_grid
+            payload["halofit_version"] = np.asarray(self.halofit_version)
+        np.savez(filename, **payload)
 
     @classmethod
     def load_grids(cls, filename: str) -> "Cosmology":
-        """Load saved ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` arrays from an ``.npz`` archive.
+        """Load saved ``(pk, pk_cb, dlnpk_dlnk, hmf, z, k, Mh)`` (and optional ``pk_nl``) arrays from an ``.npz`` archive.
 
         Returns a lightweight partial instance holding only the saved grid arrays
         (not background quantities such as ``chi`` or ``Hz``; ``to_jax_grid()``
@@ -912,6 +915,12 @@ class Cosmology:
             )
             if "dlnpk_dlnk" in data:
                 instance.dlnpk_dlnk = data["dlnpk_dlnk"].copy()
+            instance.pk_nl_grid = (
+                data["pk_nl"].copy() if "pk_nl" in data else None
+            )
+            instance.halofit_version = (
+                str(data["halofit_version"]) if "halofit_version" in data else "mead2020"
+            )
             instance.z = data["z"].copy()
             instance.k = data["k"].copy()
             instance.hmf_grid = data["hmf"].copy()

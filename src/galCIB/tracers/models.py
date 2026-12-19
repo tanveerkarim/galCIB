@@ -99,19 +99,25 @@ def planck_color_corrections(nu_eff_ghz: Sequence[float]) -> Array:
     return jnp.asarray(vals, dtype=jnp.float64)
 
 
+# Safely above sqrt(finfo(float64).tiny) ~ 1.49e-154 so XLA's (A/d)/d -> A/(d*d)
+# algebraic rewrite cannot flush d*d to 0 under CPU DAZ/FTZ (Claude F3).
+_DENOM_ZERO_TOL: float = 2.0 * float(jnp.sqrt(jnp.finfo(jnp.float64).tiny))
+
+
 def _safe_divide_norm(num: Array, denom: Array, *, square: bool = False) -> Array:
     """Divide ``num`` by ``denom`` (or ``denom**2`` sequentially) with safe AD.
 
-    Returns ``0.0`` where ``denom == 0.0`` (e.g., outside survey support or zero
-    emissivity) and ``NaN`` where ``num`` is non-finite, ``denom < 0``,
-    ``denom`` is non-finite, or the quotient overflows/becomes non-finite,
-    isolating sibling gradients under reverse-mode AD. Note that on XLA CPU with
-    DAZ/FTZ enabled, subnormal denominators below ``~2.2e-308`` flush to ``0.0``.
+    Returns ``0.0`` where ``denom < _DENOM_ZERO_TOL`` (``~2.98e-154``, i.e.
+    zero support on narrow-Gaussian ``n(z)`` tails or zero emissivity, immune
+    to XLA ``(A/d)/d -> A/(d*d)`` reassociation under CPU DAZ/FTZ) and ``NaN``
+    where ``num`` is non-finite, ``denom < 0``, ``denom`` is non-finite, or the
+    quotient overflows/becomes non-finite, isolating sibling gradients under
+    reverse-mode AD.
     """
     n_raw = jax.lax.stop_gradient(num)
     d_raw = jax.lax.stop_gradient(denom)
     bad = (~jnp.isfinite(n_raw)) | (~jnp.isfinite(d_raw)) | (d_raw < 0.0)
-    zero = (~bad) & (d_raw == 0.0)
+    zero = (~bad) & (d_raw < _DENOM_ZERO_TOL)
     safe_num = jnp.where(bad | zero, 0.0, num)
     safe_den = jnp.where(bad | zero, 1.0, denom)
     res = (safe_num / safe_den) / safe_den if square else (safe_num / safe_den)
@@ -207,6 +213,11 @@ def _build_matter_halo_kernel(
             "use 'halo_model' or CAMB 'halofit'.)"
         )
     if matter_model == "halofit":
+        if structure is not None or u_m is not None:
+            raise ValueError(
+                "matter_model='halofit' does not use 'structure' or 'u_m'; "
+                "omit them or pass matter_model='halo_model'."
+            )
         src = grid.pk_nl_grid if pk_nl is None else pk_nl
         if src is None:
             raise ValueError(
@@ -227,6 +238,11 @@ def _build_matter_halo_kernel(
         safe_pk = jnp.where(bad_pk, jnp.nan, jnp.where(bad_pk, 1.0, pk_a))
         return TracerHaloKernel(kind="nonlinear_field", pk_nl=safe_pk)
 
+    if pk_nl is not None:
+        raise ValueError(
+            "matter_model='halo_model' does not accept 'pk_nl'; "
+            "omit pk_nl or pass matter_model='halofit'."
+        )
     if structure is None:
         raise ValueError("matter_model='halo_model' requires a HaloStructure instance.")
     if not isinstance(structure, HaloStructure):
@@ -309,6 +325,7 @@ def _build_matter_halo_kernel(
         kind="continuous",
         u_cont=u_cont,
         i2h_counterterm=counterterm,
+        structure_use_cb=structure.use_cb,
     )
 
 
@@ -333,13 +350,18 @@ class GalaxyTracer:
     W_g: Array
     occupation: HODOccupation
     nbar_g: Array
-    u_sat: Array
     halo_kernel: TracerHaloKernel
     W_mu: Array | None = None
     shot_noise: Array | None = None
     use_cb: bool = True
     use_little_h: bool = False
     name: str = "galaxy"
+
+    @property
+    def u_sat(self) -> Array:
+        """Satellite Fourier profile ``u(k, M_h, z)`` delegating to ``halo_kernel``."""
+        assert self.halo_kernel.u_sat is not None
+        return self.halo_kernel.u_sat
 
     @property
     def kind(self) -> str:
@@ -382,7 +404,6 @@ class GalaxyTracer:
             self.W_g,
             self.occupation,
             self.nbar_g,
-            self.u_sat,
             self.halo_kernel,
             self.W_mu,
             self.shot_noise,
@@ -397,10 +418,9 @@ class GalaxyTracer:
         object.__setattr__(obj, "W_g", children[0])
         object.__setattr__(obj, "occupation", children[1])
         object.__setattr__(obj, "nbar_g", children[2])
-        object.__setattr__(obj, "u_sat", children[3])
-        object.__setattr__(obj, "halo_kernel", children[4])
-        object.__setattr__(obj, "W_mu", children[5])
-        object.__setattr__(obj, "shot_noise", children[6])
+        object.__setattr__(obj, "halo_kernel", children[3])
+        object.__setattr__(obj, "W_mu", children[4])
+        object.__setattr__(obj, "shot_noise", children[5])
         object.__setattr__(obj, "use_cb", aux[0])
         object.__setattr__(obj, "use_little_h", aux[1])
         object.__setattr__(obj, "name", aux[2])
@@ -483,6 +503,7 @@ class GalaxyTracer:
             u_sat=u_arr,
             w_cs_1h=w_cs,
             w_ss_1h=w_ss,
+            structure_use_cb=cb_flag,
         )
         sn = None if shot_noise is None else jnp.asarray(shot_noise, dtype=jnp.float64)
         if sn is not None:
@@ -495,7 +516,6 @@ class GalaxyTracer:
             W_g=wins.Wg,
             occupation=occ_eff,
             nbar_g=nbar_g,
-            u_sat=u_arr,
             halo_kernel=kernel,
             W_mu=wins.Wmu,
             shot_noise=sn,
@@ -592,14 +612,22 @@ class CIBTracer:
     Uses physical ``W_cib(nu, z) = jbar_nu(z) / (1 + z)`` ``(Nnu, Nz)`` and
     overdensity-normalized halo weights ``dj_cen / jbar``, ``dj_sub / jbar`` so
     all 3D spectra share uniform ``cMpc^3`` units and ``I_I(k -> 0) = b_eff^I``.
-    Note: future-version ELG-CIB cross-conformity is tracked in
-    ``docs/LEGACY_PHYSICS_LEDGER.md``.
+
+    Important:
+        ``color_correction`` is **opt-in** and defaults to ``None`` (safe for
+        non-Planck bands and unshifted legacy parity). Pass
+        ``color_correction="planck"`` (or explicit positive factors) to apply
+        color corrections — leaving it ``None`` keeps
+        ``color_correct_shot_noise=True`` inactive.
+
+    Note:
+        Future-version ELG-CIB cross-conformity is tracked in
+        ``docs/LEGACY_PHYSICS_LEDGER.md``.
     """
 
     W_cib: Array
     emissivity: CIBEmissivity
     jbar: Array
-    u_sat: Array
     halo_kernel: TracerHaloKernel
     color_correction: Array | None = None
     shot_noise: Array | None = None
@@ -608,6 +636,12 @@ class CIBTracer:
     use_cb: bool = True
     use_little_h: bool = False
     name: str = "cib"
+
+    @property
+    def u_sat(self) -> Array:
+        """Satellite Fourier profile ``u(k, M_h, z)`` delegating to ``halo_kernel``."""
+        assert self.halo_kernel.u_sat is not None
+        return self.halo_kernel.u_sat
 
     @property
     def kind(self) -> str:
@@ -636,7 +670,6 @@ class CIBTracer:
             self.W_cib,
             self.emissivity,
             self.jbar,
-            self.u_sat,
             self.halo_kernel,
             self.color_correction,
             self.shot_noise,
@@ -660,10 +693,9 @@ class CIBTracer:
         object.__setattr__(obj, "W_cib", children[0])
         object.__setattr__(obj, "emissivity", children[1])
         object.__setattr__(obj, "jbar", children[2])
-        object.__setattr__(obj, "u_sat", children[3])
-        object.__setattr__(obj, "halo_kernel", children[4])
-        object.__setattr__(obj, "color_correction", children[5])
-        object.__setattr__(obj, "shot_noise", children[6])
+        object.__setattr__(obj, "halo_kernel", children[3])
+        object.__setattr__(obj, "color_correction", children[4])
+        object.__setattr__(obj, "shot_noise", children[5])
         object.__setattr__(obj, "color_correct_shot_noise", aux[0])
         object.__setattr__(obj, "nu_eff_ghz", aux[1])
         object.__setattr__(obj, "use_cb", aux[2])
@@ -684,7 +716,12 @@ class CIBTracer:
         use_cb: bool = True,
         name: str = "cib",
     ) -> "CIBTracer":
-        """Build a :class:`CIBTracer` from precomputed :class:`CIBEmissivity` and ``u_sat``."""
+        """Build a :class:`CIBTracer` from precomputed :class:`CIBEmissivity` and ``u_sat``.
+
+        Note: ``color_correction`` is opt-in (default ``None``, leaving
+        ``color_correct_shot_noise=True`` inactive until ``"planck"`` or an
+        explicit positive array is supplied).
+        """
         if not isinstance(emissivity, CIBEmissivity):
             raise TypeError(
                 f"emissivity must be a CIBEmissivity, got {type(emissivity).__name__}."
@@ -705,7 +742,13 @@ class CIBTracer:
         w_cib = cib_window(grid, jbar)  # (Nnu, Nz)
         w_cen = _safe_divide_norm(emissivity.dj_cen, jbar[:, None, :])
         w_sat = _safe_divide_norm(emissivity.dj_sub, jbar[:, None, :])
-        kernel = TracerHaloKernel(kind="discrete", w_cen=w_cen, w_sat=w_sat, u_sat=u_arr)
+        kernel = TracerHaloKernel(
+            kind="discrete",
+            w_cen=w_cen,
+            w_sat=w_sat,
+            u_sat=u_arr,
+            structure_use_cb=cb_flag,
+        )
 
         n_nu = int(emissivity.n_bands)
         cc_arr = _resolve_color_correction(color_correction, n_nu, emissivity.nu_eff_ghz)
@@ -714,7 +757,6 @@ class CIBTracer:
             W_cib=w_cib,
             emissivity=emissivity,
             jbar=jbar,
-            u_sat=u_arr,
             halo_kernel=kernel,
             color_correction=cc_arr,
             shot_noise=sn_mat,
@@ -747,7 +789,12 @@ class CIBTracer:
         profile_registry: ModelRegistry[ProfileFn] = HALO_PROFILE_REGISTRY,
         emissivity_kwargs: Mapping[str, Any] | None = None,
     ) -> "CIBTracer":
-        """Build a :class:`CIBTracer` end-to-end from SFR/SED/profile registries."""
+        """Build a :class:`CIBTracer` end-to-end from SFR/SED/profile registries.
+
+        Note: ``color_correction`` is opt-in (default ``None``, leaving
+        ``color_correct_shot_noise=True`` inactive until ``"planck"`` or an
+        explicit positive array is supplied).
+        """
         extra: dict[str, Any] = dict(emissivity_kwargs) if emissivity_kwargs is not None else {}
         eff_use_cb = _check_bool_flag(
             extra.setdefault("use_cb", structure.use_cb), "use_cb"
