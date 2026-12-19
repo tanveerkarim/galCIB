@@ -281,11 +281,16 @@ def magnification_window(
     upper_incl = jnp.triu(jnp.ones((n_z, n_z), dtype=bool), k=0)
     valid_j = upper & (~bad_chi[None, :]) & (jax.lax.stop_gradient(chi)[None, :] > 0.0)
 
-    safe_chi_i = jnp.where(bad_chi, 0.0, chi)
-    safe_chi_j = jnp.where(valid_j, chi[None, :], 1.0)
-    lensing = jnp.where(
+    # Normalize chi by stop_gradient max scale so div VJP (which squares the
+    # denominator in e.g. JAX 0.6.2) cannot underflow/overflow at extreme chi.
+    safe_chi = jnp.where(bad_chi, 0.0, chi)
+    chi_max = jax.lax.stop_gradient(jnp.max(safe_chi))
+    chi_scale = jnp.where(jnp.isfinite(chi_max) & (chi_max > 0.0), chi_max, 1.0)
+    chi_n = safe_chi / chi_scale
+    safe_chi_n_j = jnp.where(valid_j, chi_n[None, :], 1.0)
+    lensing_n = jnp.where(
         valid_j,
-        safe_chi_i[:, None] * ((safe_chi_j - safe_chi_i[:, None]) / safe_chi_j),
+        chi_n[:, None] * ((safe_chi_n_j - chi_n[:, None]) / safe_chi_n_j),
         0.0,
     )
 
@@ -296,13 +301,13 @@ def magnification_window(
     bad_g = bad_g | (~jnp.isfinite(jax.lax.stop_gradient(g_z)))
     safe_g = jnp.where(bad_g, 0.0, g_z)
 
-    integral = jnp.einsum("ij,ij,j->i", safe_wt, lensing, safe_g)
+    integral_n = jnp.einsum("ij,ij,j->i", safe_wt, lensing_n, safe_g)
 
     safe_z = jnp.where(bad_z, 0.0, z)
     safe_om0 = jnp.where(bad_om0, 1.0, om0)
     safe_h0c = jnp.where(bad_h0c, 1.0, h0_c)
-    prefactor = 3.0 * safe_om0 * (safe_h0c * safe_h0c) * (1.0 + safe_z)
-    out = prefactor * integral
+    prefactor = 3.0 * safe_om0 * ((safe_h0c * safe_h0c) * chi_scale) * (1.0 + safe_z)
+    out = prefactor * integral_n
 
     bad_row = (
         bad_z
@@ -416,20 +421,23 @@ def cmb_lensing_window(
     bad_h0c = (~jnp.isfinite(jax.lax.stop_gradient(h0_c))) | (jax.lax.stop_gradient(h0_c) <= 0.0)
     bad = bad_cs | bad_z | bad_chi | bad_om0 | bad_h0c
 
+    # Normalize chi / chi_star by stop_gradient cs_scale so div VJP (which
+    # squares the denominator in e.g. JAX 0.6.2) always sees safe_cs_n == 1.0.
     in_front = (~bad) & (jax.lax.stop_gradient(chi) < cs_raw)
+    cs_scale = jnp.where(jnp.isfinite(cs_raw) & (cs_raw > 0.0), cs_raw, 1.0)
     safe_z = jnp.where(in_front, z, 0.0)
-    safe_chi = jnp.where(in_front, chi, 0.0)
-    safe_cs = jnp.where(in_front, cs, 1.0)
+    safe_chi_n = jnp.where(in_front, chi / cs_scale, 0.0)
+    safe_cs_n = jnp.where(in_front, cs / cs_scale, 1.0)
     safe_om0 = jnp.where(in_front, om0, 1.0)
     safe_h0c = jnp.where(in_front, h0_c, 1.0)
 
+    geom_n = safe_chi_n * ((safe_cs_n - safe_chi_n) / safe_cs_n)
     val = (
         1.5
         * safe_om0
-        * (safe_h0c * safe_h0c)
+        * ((safe_h0c * safe_h0c) * cs_scale)
         * (1.0 + safe_z)
-        * safe_chi
-        * ((safe_cs - safe_chi) / safe_cs)
+        * geom_n
     )
     out = jnp.where(in_front, val, 0.0)
     bad = bad | (~jnp.isfinite(jax.lax.stop_gradient(out)))
