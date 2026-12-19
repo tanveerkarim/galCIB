@@ -35,6 +35,19 @@ from .halo import (
     tinker08_hmf,
     tinker08_multiplicity,
 )
+from .tracers import (
+    GalaxySurvey,
+    GalaxyWindows,
+    cib_geometric_window,
+    cib_window,
+    cmb_lensing_window,
+    galaxy_window,
+    galaxy_windows,
+    mag_alpha_from_s,
+    mag_s_from_alpha,
+    magnification_window,
+    normalize_pz,
+)
 
 __all__ = [
     "Cosmology",
@@ -80,6 +93,17 @@ __all__ = [
     "evaluate_profile",
     "tinker08_hmf",
     "tinker08_multiplicity",
+    "GalaxySurvey",
+    "GalaxyWindows",
+    "cib_geometric_window",
+    "cib_window",
+    "cmb_lensing_window",
+    "galaxy_window",
+    "galaxy_windows",
+    "mag_alpha_from_s",
+    "mag_s_from_alpha",
+    "magnification_window",
+    "normalize_pz",
 ]
 
 __version__ = "0.1.0"
