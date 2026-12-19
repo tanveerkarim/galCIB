@@ -49,6 +49,18 @@ def _check_bool_flag(value: Any, name: str) -> bool:
     return value
 
 
+def _warn_nonflat_lensing(grid: CosmologyGrid, func_name: str) -> None:
+    """Emit a ``UserWarning`` when lensing kernels assume ``f_K(chi) = chi`` on ``Ok0 != 0``."""
+    ok0 = float(getattr(grid, "Ok0", 0.0))
+    if abs(ok0) > 1e-5:
+        warnings.warn(
+            f"{func_name} assumes a spatially flat universe (f_K(chi) = chi), "
+            f"but grid.Ok0={ok0:.4g} != 0.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def _check_concrete(cond_bad: Array, message: str) -> None:
     try:
         if bool(jnp.any(cond_bad)):
@@ -220,8 +232,9 @@ def magnification_window(
 
     Consumes **total-matter** ``grid.Om0`` (massive neutrinos active) and
     ``grid.H0_over_c_grid`` so ``W_mu ~ h^-1`` on ``use_little_h=True`` grids
-    and lensing spectra are strictly ``h``-invariant. Evaluated with exact
-    vectorized upper-triangular composite Simpson quadrature
+    and lensing spectra are strictly ``h``-invariant. Assumes a spatially flat
+    universe (``f_K(chi) = chi``; warns if ``|grid.Ok0| > 1e-5``). Evaluated with
+    exact vectorized upper-triangular composite Simpson quadrature
     (:func:`~galCIB.numerics.quadrature.tail_simpson_weights`).
 
     Args:
@@ -239,6 +252,7 @@ def magnification_window(
         (``use_little_h=False``) or ``(cMpc/h)^-1`` (``use_little_h=True``).
     """
     norm_flag = _check_bool_flag(normalize, "normalize")
+    _warn_nonflat_lensing(grid, "magnification_window")
     alpha_z = _resolve_mag_alpha(grid, mag_alpha=mag_alpha, mag_s=mag_s, allow_none=False)
     assert alpha_z is not None
     if norm_flag:
@@ -363,7 +377,8 @@ def cmb_lensing_window(
         (1 + z)\\,\\chi(z)\\,\\frac{\\chi_* - \\chi(z)}{\\chi_*}\\,\\Theta(\\chi_* - \\chi(z))
 
     Uses **total-matter** ``grid.Om0`` and ``grid.H0_over_c_grid`` so
-    ``W_kappa ~ h^-1`` on ``use_little_h=True`` grids.
+    ``W_kappa ~ h^-1`` on ``use_little_h=True`` grids. Assumes a spatially flat
+    universe (``f_K(chi) = chi``; warns if ``|grid.Ok0| > 1e-5``).
 
     Args:
         grid: :class:`CosmologyGrid` supplying ``z``, ``chi``, ``Om0``,
@@ -382,6 +397,7 @@ def cmb_lensing_window(
             "chi_star must be provided or present on grid.chi_star (construct "
             "grid via CosmologyGrid.from_cosmology or pass chi_star explicitly)."
         )
+    _warn_nonflat_lensing(grid, "cmb_lensing_window")
     cs = jnp.asarray(cs_src, dtype=jnp.float64)
     if cs.ndim != 0:
         raise ValueError(f"chi_star must be scalar (), got shape {cs.shape}.")

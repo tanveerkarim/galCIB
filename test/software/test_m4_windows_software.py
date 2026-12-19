@@ -109,6 +109,7 @@ def _grid_kwargs(grid: CosmologyGrid, **overrides) -> dict:
         use_little_h=grid.use_little_h,
         c_km_s=grid.c_km_s,
         chi_star=grid.chi_star,
+        Ok0=grid.Ok0,
     )
     kw.update(overrides)
     return kw
@@ -1049,8 +1050,9 @@ class TestGalaxySurveyAndWindows:
 
         # Sentinel tree_unflatten (JAX internal marker compatibility)
         g_sent = tuple(object() for _ in range(30))
-        g_unf = CosmologyGrid.tree_unflatten((True, 299792.458), g_sent)
+        g_unf = CosmologyGrid.tree_unflatten((True, 299792.458, 0.01), g_sent)
         assert g_unf.use_little_h is True and g_unf.c_km_s == 299792.458
+        assert g_unf.Ok0 == 0.01
         assert g_unf.z is g_sent[0] and g_unf.chi_star is g_sent[29]
 
         w_sent = tuple(object() for _ in range(2))
@@ -1076,6 +1078,64 @@ class TestGalaxySurveyAndWindows:
         for i in range(3):
             ref = s_min.windows(synthetic_grid, mag_alpha=alphas[i])
             np.testing.assert_allclose(w_batch.Wmu[i], ref.Wmu, rtol=1e-14)
+
+    def test_ok0_propagation_and_nonflat_lensing_warnings(
+        self,
+        synthetic_grid: CosmologyGrid,
+        camb_cosmo_mnu: Cosmology,
+    ) -> None:
+        # Default Ok0 == 0.0 and propagation from Cosmology
+        assert synthetic_grid.Ok0 == 0.0
+        assert isinstance(camb_cosmo_mnu.Ok0, float)
+        g_camb = CosmologyGrid.from_cosmology(camb_cosmo_mnu)
+        assert g_camb.Ok0 == camb_cosmo_mnu.Ok0
+        assert abs(g_camb.Ok0) <= 1e-5
+
+        # Custom finite Ok0 preserved across tree_flatten/unflatten and with_overrides
+        g_ok = CosmologyGrid.from_arrays(
+            **_grid_kwargs(synthetic_grid, Ok0=0.01, chi_star=13800.0)
+        )
+        assert g_ok.Ok0 == 0.01
+        ch, aux = g_ok.tree_flatten()
+        assert len(aux) == 3 and aux[2] == 0.01
+        assert CosmologyGrid.tree_unflatten(aux, ch).Ok0 == 0.01
+        assert g_ok.with_overrides(mnu=0.0).Ok0 == 0.01
+        assert g_ok.with_overrides(Ok0=-0.02).Ok0 == -0.02
+
+        # Non-finite Ok0 raises ValueError
+        for bad_ok0 in (float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError, match="Ok0"):
+                synthetic_grid.with_overrides(Ok0=bad_ok0)
+
+        # Non-flat UserWarning on magnification_window and cmb_lensing_window
+        nz = _synth_nz(synthetic_grid)
+        for ok0_val in (0.01, -0.01):
+            g_nf = synthetic_grid.with_overrides(Ok0=ok0_val, chi_star=13800.0)
+            with warnings.catch_warnings(record=True) as rec_mag:
+                warnings.simplefilter("always")
+                magnification_window(g_nf, nz, mag_alpha=1.5)
+            uw_mag = [w for w in rec_mag if issubclass(w.category, UserWarning)]
+            assert len(uw_mag) == 1
+            msg_mag = str(uw_mag[0].message)
+            assert "Ok0" in msg_mag and "flat" in msg_mag
+
+            with warnings.catch_warnings(record=True) as rec_cmb:
+                warnings.simplefilter("always")
+                cmb_lensing_window(g_nf)
+            uw_cmb = [w for w in rec_cmb if issubclass(w.category, UserWarning)]
+            assert len(uw_cmb) == 1
+            msg_cmb = str(uw_cmb[0].message)
+            assert "Ok0" in msg_cmb and "flat" in msg_cmb
+
+        # Zero warnings when |Ok0| <= 1e-5
+        for ok0_flat in (0.0, 1e-6):
+            g_fl = synthetic_grid.with_overrides(Ok0=ok0_flat, chi_star=13800.0)
+            with warnings.catch_warnings(record=True) as rec_fl:
+                warnings.simplefilter("always")
+                magnification_window(g_fl, nz, mag_alpha=1.5)
+                cmb_lensing_window(g_fl)
+            uw_fl = [w for w in rec_fl if issubclass(w.category, UserWarning)]
+            assert len(uw_fl) == 0
 
 
 # ===========================================================================

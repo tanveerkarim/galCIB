@@ -164,6 +164,8 @@ class CosmologyGrid:
         c_km_s: Speed of light in ``km s^-1`` (static metadata, strictly positive).
         chi_star: Optional comoving radial distance to CMB last scattering
             ``chi(z_*)``, scalar ``()`` [``cMpc`` or ``cMpc / h``].
+        Ok0: Present spatial curvature density parameter ``Omega_k,0`` (static
+            metadata, finite float, default ``0.0``).
     """
 
     z: Array
@@ -198,8 +200,9 @@ class CosmologyGrid:
     use_little_h: bool = False
     c_km_s: float = _SPEED_OF_LIGHT_KM_S
     chi_star: Array | None = None
+    Ok0: float = 0.0
 
-    def tree_flatten(self) -> tuple[tuple[Array | None, ...], tuple[bool, float]]:
+    def tree_flatten(self) -> tuple[tuple[Array | None, ...], tuple[bool, float, float]]:
         children = (
             self.z,
             self.k,
@@ -232,19 +235,20 @@ class CosmologyGrid:
             self.mnu,
             self.chi_star,
         )
-        aux = (self.use_little_h, self.c_km_s)
+        aux = (self.use_little_h, self.c_km_s, self.Ok0)
         return children, aux
 
     @classmethod
     def tree_unflatten(
-        cls, aux_data: tuple[bool, float], children: tuple[Array | None, ...]
+        cls, aux_data: tuple[bool, float, float], children: tuple[Array | None, ...]
     ) -> "CosmologyGrid":
-        use_little_h, c_km_s = aux_data
+        use_little_h, c_km_s, ok0 = aux_data
         return cls(
             *children[:29],  # type: ignore[arg-type]
             use_little_h=use_little_h,
             c_km_s=c_km_s,
             chi_star=children[29],
+            Ok0=ok0,
         )
 
     @property
@@ -469,9 +473,11 @@ class CosmologyGrid:
           also explicitly passed.
         - ``Om0``, ``Ocb0``, ``Onu0``, ``mean_density0``, ``mean_cb_density0``
           are preserved verbatim unless explicitly overridden.
-        - **Not auto-recomputed:** ``hmf_grid`` and ``dlnpk_dlnk`` are
-          preserved verbatim when overriding ``pk_grid``, ``pk_cb_grid``,
-          ``k``, ``Mh``, or ``Om0``; recompute them explicitly (e.g., via
+        - **Not auto-recomputed:** ``hmf_grid``, ``dlnpk_dlnk``, and
+          ``chi_star`` are preserved verbatim when overriding ``pk_grid``,
+          ``pk_cb_grid``, ``k``, ``Mh``, ``chi``, ``H0``, or ``Om0`` (aside from
+          the ``use_little_h`` unit rescaling of ``chi_star`` noted above).
+          Recompute them explicitly (e.g., via
           :func:`~galCIB.halo.tinker08_hmf`) or pass updated arrays alongside
           the override if consistency is required.
 
@@ -517,6 +523,7 @@ class CosmologyGrid:
             "use_little_h",
             "c_km_s",
             "chi_star",
+            "Ok0",
         }
         unknown = set(kwargs) - allowed
         if unknown:
@@ -617,6 +624,7 @@ class CosmologyGrid:
             "use_little_h": self.use_little_h,
             "c_km_s": self.c_km_s,
             "chi_star": chi_star_val,
+            "Ok0": self.Ok0,
         }
         base.update(kwargs)
         base["_warn_little_h"] = eff_use_little_h and not self.use_little_h
@@ -667,6 +675,7 @@ class CosmologyGrid:
             use_little_h=bool(cosmo.use_little_h),
             c_km_s=float(cosmo.c),
             chi_star=getattr(cosmo, "chi_star", None),
+            Ok0=float(getattr(cosmo, "Ok0", 0.0)),
             _warn_little_h=False,
         )
 
@@ -705,6 +714,7 @@ class CosmologyGrid:
         use_little_h: bool = False,
         c_km_s: float = _SPEED_OF_LIGHT_KM_S,
         chi_star: Any | None = None,
+        Ok0: float = 0.0,
         _warn_little_h: bool = True,
         _warn_stacklevel: int = 3,
     ) -> "CosmologyGrid":
@@ -730,6 +740,11 @@ class CosmologyGrid:
         if not math.isfinite(c_val) or c_val <= 0.0:
             raise ValueError(
                 f"CosmologyGrid.c_km_s must be finite and strictly positive, got {c_km_s}."
+            )
+        ok0_val = float(Ok0)
+        if not math.isfinite(ok0_val):
+            raise ValueError(
+                f"CosmologyGrid.Ok0 must be finite, got {Ok0}."
             )
 
         z_a = jnp.asarray(z, dtype=jnp.float64)
@@ -1050,4 +1065,5 @@ class CosmologyGrid:
             use_little_h=use_h_flag,
             c_km_s=c_val,
             chi_star=chi_star_a,
+            Ok0=ok0_val,
         )

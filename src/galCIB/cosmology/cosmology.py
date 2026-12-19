@@ -397,6 +397,7 @@ class Cosmology:
         self._cosmo_params = p
         self.H0 = float(p["H0"])
         self.h = self.H0 / 100.0
+        self.Ok0: float = float(p["Ok0"])
         self.mnu = mnu_final
         self.n_massive_neutrinos = n_mass_final
 

@@ -20,6 +20,10 @@ def _cartwright_last_panel(h0: Array, h1: Array) -> tuple[Array, Array, Array]:
     (``h0, h1 < 0``) grids, switches branchlessly on ``|h1| <= |h0|`` to avoid
     ``r^2`` / ``2*r`` overflow for extreme aspect ratios (``|h1/h0| >= 1e103``),
     and guards invalid spacings via ``stop_gradient`` + double-``jnp.where``.
+    Note that extreme aspect ratios ``r = max(|h1/h0|, |h0/h1|) >> 1`` stay
+    finite (no overflow) but intrinsically lose ``~r * eps_mach`` relative
+    accuracy due to ``beta - eta`` cancellation (same limitation as
+    ``scipy.integrate.simpson``); physical grids have ``r ~ O(1)``.
     """
     h0_r = jax.lax.stop_gradient(h0)
     h1_r = jax.lax.stop_gradient(h1)
