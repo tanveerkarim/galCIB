@@ -179,6 +179,8 @@ def _validate_kennicutt_k(kennicutt_k: Any) -> float:
 def _validate_nu_eff(
     nu_eff_ghz: Sequence[float] | Iterable[float] | None,
     n_bands: int,
+    *,
+    band_label: str = "snu",
 ) -> tuple[float, ...] | None:
     if nu_eff_ghz is None:
         return None
@@ -190,7 +192,7 @@ def _validate_nu_eff(
     raw = tuple(nu_eff_ghz)
     if len(raw) != n_bands:
         raise ValueError(
-            f"nu_eff_ghz length ({len(raw)}) must match snu band count ({n_bands})."
+            f"nu_eff_ghz length ({len(raw)}) must match {band_label} band count ({n_bands})."
         )
     freqs_list: list[float] = []
     for f in raw:
@@ -753,12 +755,23 @@ def _combine_cib_emissivity_impl(
         extreme_s, 0.0, snu_geom_dir[:, None, :] * fs_dir[None, :, :]
     )
 
-    # Log-space fallback for extreme positive scales
-    log_geom_k = (2.0 * jnp.log(safe_chi) + jnp.log1p(safe_z)) - math.log(k_val)  # (Nz,)
-    log_snu = jnp.log(jnp.where(snu_pos, safe_snu, 1.0))  # (Nnu, Nz)
-    log_nc = jnp.log(jnp.where(nc_pos, safe_ncen, 1.0))  # (NMh, Nz)
-    log_fc = jnp.log(jnp.where(fc_pos, safe_sfr_c, 1.0))  # (NMh, Nz)
-    log_fs = jnp.log(jnp.where(fs_pos, safe_sfr_s, 1.0))  # (NMh, Nz)
+    # Log-space fallback for extreme positive scales. Gate inputs on active
+    # log-space masks so dormant tiny-tail values (< sqrt(DBL_MIN) ~ 1.5e-154)
+    # never enter jnp.log and trigger 0 / y^2 = 0/0 NaNs in jax.hessian on
+    # JAX < 0.12 (e.g., JAX 0.6.2 / 0.10.2 in CI).
+    any_log_c_mz = jnp.any(need_log_c, axis=0)  # (NMh, Nz)
+    any_log_s_mz = jnp.any(need_log_s, axis=0)  # (NMh, Nz)
+    any_log_snu = jnp.any(need_log_c | need_log_s, axis=1)  # (Nnu, Nz)
+    any_log_z = jnp.any(any_log_snu, axis=0)  # (Nz,)
+
+    log_geom_k = (
+        2.0 * jnp.log(jnp.where(any_log_z, safe_chi, 1.0))
+        + jnp.log1p(jnp.where(any_log_z, safe_z, 0.0))
+    ) - math.log(k_val)  # (Nz,)
+    log_snu = jnp.log(jnp.where(snu_pos & any_log_snu, safe_snu, 1.0))  # (Nnu, Nz)
+    log_nc = jnp.log(jnp.where(nc_pos & any_log_c_mz, safe_ncen, 1.0))  # (NMh, Nz)
+    log_fc = jnp.log(jnp.where(fc_pos & any_log_c_mz, safe_sfr_c, 1.0))  # (NMh, Nz)
+    log_fs = jnp.log(jnp.where(fs_pos & any_log_s_mz, safe_sfr_s, 1.0))  # (NMh, Nz)
 
     log_dj_c = (log_geom_k[None, :] + log_snu)[:, None, :] + (log_nc + log_fc)[None, :, :]
     log_dj_s = (log_geom_k[None, :] + log_snu)[:, None, :] + log_fs[None, :, :]
