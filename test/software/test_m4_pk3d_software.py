@@ -308,32 +308,31 @@ def test_error_paths_mixing_structure_and_units(
 
 
 # 7. F2: hmcode2020_kstar, damp_one_halo & one_halo_damping validation + jit/vmap
-def test_one_halo_damping_contracts_and_vmap(
-    lens_grid: CosmologyGrid, halo_struct: HaloStructure, base_tracers,
-) -> None:
+def test_one_halo_damping_contracts_and_vmap(lens_grid: CosmologyGrid, halo_struct: HaloStructure, base_tracers) -> None:
     g, _, _, _, k_nl = base_tracers
     ks_cb = hmcode2020_kstar(lens_grid, use_cb=True)
     assert ks_cb.shape == (lens_grid.Nz,) and ks_cb.dtype == _F64 and bool(jnp.all(ks_cb > 0.0))
-    with pytest.raises(TypeError, match="use_cb must be a bool"):
-        hmcode2020_kstar(lens_grid, use_cb=1)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="1D k length"):
-        damp_one_halo(lens_grid.k[:-1], jnp.ones((lens_grid.Nk, lens_grid.Nz)), ks_cb)
-    with pytest.raises(ValueError, match="1D k_star length"):
-        damp_one_halo(lens_grid.k, jnp.ones((lens_grid.Nk, lens_grid.Nz)), ks_cb[:-1])
-    with pytest.raises(TypeError, match="got None"):
-        power_spectrum_3d(lens_grid, g, structure=halo_struct, hmalpha=0.7, one_halo_damping=None)  # type: ignore[arg-type]
-    for bad in (-0.1, float("nan"), float("inf"), jnp.ones((3,))):
-        with pytest.raises(ValueError):
-            power_spectrum_3d(lens_grid, g, structure=halo_struct, hmalpha=0.7, one_halo_damping=bad)
-    with pytest.raises(ValueError):
-        power_spectrum_3d(lens_grid, k_nl, one_halo_damping=-0.1)
-
+    err_cases = [
+        (lambda: hmcode2020_kstar(lens_grid, use_cb=1), TypeError, "use_cb must be a bool"),  # type: ignore[arg-type]
+        (lambda: damp_one_halo(lens_grid.k[:-1], jnp.ones((lens_grid.Nk, lens_grid.Nz)), ks_cb), ValueError, "1D k length"),
+        (lambda: damp_one_halo(lens_grid.k, jnp.ones((lens_grid.Nk, lens_grid.Nz)), ks_cb[:-1]), ValueError, "1D k_star length"),
+        (lambda: power_spectrum_3d(lens_grid, g, structure=halo_struct, hmalpha=0.7, one_halo_damping=None), TypeError, "got None"),  # type: ignore[arg-type]
+        (lambda: jax.jit(lambda d: power_spectrum_3d(lens_grid, g, structure=halo_struct, hmalpha=0.7, one_halo_damping=d))(True), TypeError, "boolean array/tracer"),
+        (lambda: jax.jit(lambda d: power_spectrum_3d(lens_grid, k_nl, one_halo_damping=d))(True), TypeError, "boolean array/tracer"),
+        (lambda: power_spectrum_3d(lens_grid, k_nl, one_halo_damping=-0.1), ValueError, ""),
+        *[(lambda b=b: power_spectrum_3d(lens_grid, g, structure=halo_struct, hmalpha=0.7, one_halo_damping=b), ValueError, "") for b in (-0.1, float("nan"), float("inf"), jnp.ones((3,)))],
+    ]
+    for fn, exc, pat in err_cases:
+        with pytest.raises(exc, match=pat or None):
+            fn()
+    # R2-F5: np.bool_ behaves identically to Python bool on halo_model and nonlinear_field.
+    for flag, py_flag in ((np.True_, True), (np.False_, False)):
+        _eq(power_spectrum_3d(lens_grid, g, structure=halo_struct, hmalpha=0.7, one_halo_damping=flag).p_1h,
+            power_spectrum_3d(lens_grid, g, structure=halo_struct, hmalpha=0.7, one_halo_damping=py_flag).p_1h)
+    _eq(power_spectrum_3d(lens_grid, k_nl, one_halo_damping=np.True_).p_tot, power_spectrum_3d(lens_grid, k_nl).p_tot)
     ks_1d, ks_2d = ks_cb, jnp.broadcast_to(ks_cb[None, :], (lens_grid.Nk, lens_grid.Nz))
-    ps_s = power_spectrum_3d(lens_grid, g, structure=halo_struct, hmalpha=0.7, one_halo_damping=0.05)
-    ps_1 = _JIT_PK3D_DAMP(lens_grid, halo_struct, g, ks_1d)
-    ps_2 = _JIT_PK3D_DAMP(lens_grid, halo_struct, g, ks_2d)
-    _ac(ps_1.p_tot, ps_2.p_tot, rtol=1e-13, atol=0.0)
-    assert ps_s.p_tot.dtype == _F64
+    assert power_spectrum_3d(lens_grid, g, structure=halo_struct, hmalpha=0.7, one_halo_damping=0.05).p_tot.dtype == _F64
+    _ac(_JIT_PK3D_DAMP(lens_grid, halo_struct, g, ks_1d).p_tot, _JIT_PK3D_DAMP(lens_grid, halo_struct, g, ks_2d).p_tot, rtol=1e-13, atol=0.0)
     ks_batch = jnp.asarray([0.02, 0.05, 0.1], dtype=_F64)
     pv = _VMAP_PK3D_DAMP(lens_grid, halo_struct, g, ks_batch)
     for i, ksv in enumerate(ks_batch):

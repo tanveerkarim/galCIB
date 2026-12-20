@@ -493,7 +493,7 @@ class CosmologyGrid:
           ``H0``, ``Om0``, ``Ode0``, ``Ok0``, ``Ob_z``, ``Om_z``, ``Ocb0``,
           ``Ocb_z``, ``Onu0``, ``Onu_z``, ``rho_crit``, ``mean_density0``,
           ``mean_cb_density0``, ``Hz``, or ``mnu`` are overridden without
-          passing a new ``pk_nl_grid``. (Note: ``h`` is a read-only property
+          passing a new ``pk_nl_grid``. (Note: ``h`` is a frozen dataclass field
           derived from ``H0`` and is not an override key.)
         - ``pk_grid`` -> updates ``pk_cb_grid`` **only** when ``mnu == 0``
           (massless grids); on massive-neutrino grids (``mnu > 0``),

@@ -395,10 +395,10 @@ def test_nan_sibling_vjp_isolation_all_entrypoints(synthetic_grid):
 
 
 # 11. Mead+2021 §4.3 low-k 1-halo damping: k_* oracle, limits, boost fix & AD
-def test_hmcode2020_damping_physics_and_ad(camb_env, camb_grid_mnu_h):
-    """hmcode2020_kstar matches Simpson, suppresses k=1e-3 boost to <1e-3, and is smooth in AD."""
+def test_hmcode2020_damping_physics_and_ad(camb_env, camb_grid_mnu_h, camb_cosmo_mnu):
+    """hmcode2020_kstar matches Simpson & CAMB delta_nonu sigma8, suppresses low-k boost & smooth AD."""
     g, st, _, _, _, gal, gal_s, cib, mu_hm, _ = camb_env
-    # Independent SciPy Simpson oracle for k_*(z) = 0.05618 * sigma_{8,cb}^(-1.013) * h
+    # Independent SciPy Simpson & CAMB delta_nonu oracles for k_*(z) = 0.05618 * sigma_{8,cb}^(-1.013) * h
     k_np, h = np.asarray(g.k), float(g.h)
     x = k_np * (8.0 / h)
     w_th = 3.0 * (np.sin(x) - x * np.cos(x)) / (x**3)
@@ -406,6 +406,12 @@ def test_hmcode2020_damping_physics_and_ad(camb_env, camb_grid_mnu_h):
     ks_ref = 0.05618 * (sig8_ref ** (-1.013)) * h
     ks_p, ks_h = hmcode2020_kstar(g, use_cb=True), hmcode2020_kstar(camb_grid_mnu_h, use_cb=True)
     npt.assert_allclose(np.asarray(ks_p), ks_ref, rtol=1e-12)
+    res = camb_cosmo_mnu.camb_results
+    z_camb = np.asarray(res.Params.Transfer.PK_redshifts, dtype=np.float64)
+    idx = np.array([int(np.argmin(np.abs(z_camb - zi))) for zi in np.asarray(g.z)])
+    npt.assert_allclose(z_camb[idx], np.asarray(g.z), rtol=0.0, atol=1e-12)
+    s8_camb = np.asarray(res.get_sigmaR(8.0, var1="delta_nonu", var2="delta_nonu", hubble_units=True), dtype=np.float64)[idx] * math.sqrt(camb_cosmo_mnu.camb_pk_scale)
+    npt.assert_allclose(np.asarray(ks_p), 0.05618 * (s8_camb ** (-1.013)) * h, rtol=2e-3)
     npt.assert_allclose(np.asarray(camb_grid_mnu_h.k)[:, None] / np.asarray(ks_h)[None, :], np.asarray(g.k)[:, None] / np.asarray(ks_p)[None, :], rtol=1e-12)
 
     # Asymptotic limits, extremes, and invalid inputs

@@ -32,11 +32,12 @@ Conventions
     continuous, continuous x continuous) default to cross (``is_auto=False``).
 - Discrete x discrete cross cen-cen convention (Option B):
   ``include_cross_cen_cen=False`` (default) excludes the ``k``-independent
-  ``cen-cen`` zero-lag term from ``P_gI^{1h}`` so all zero-lag same-galaxy
-  overlap (central + same-subhalo satellite) is absorbed cleanly into the free
-  cross shot-noise parameter ``S^{g nu}`` with zero double-counting. Pass
-  ``include_cross_cen_cen=True`` (with ``hmalpha=1.0, one_halo_damping=False``)
-  to reproduce ``DopplerCIB`` Eq. A13 / legacy ``PkBuilder``.
+  ``cen-cen`` zero-lag term from ``P_gI^{1h}`` (letting central same-galaxy
+  overlap be absorbed cleanly into the free cross shot-noise parameter
+  ``S^{g nu}``; same-subhalo satellite overlap remains inside the
+  profile-weighted ``ss`` term). Pass ``include_cross_cen_cen=True`` (with
+  ``hmalpha=1.0, one_halo_damping=False``) to reproduce ``DopplerCIB`` Eq. A13
+  / legacy ``PkBuilder``.
 - Transition smoothing & low-``k`` 1-halo damping: defaults to
   ``DEFAULT_HMALPHA = 0.7`` (Yan+2023 / HMCode convention matching Halofit,
   emitting a ``UserWarning`` when ``hmalpha=None``) **together with**
@@ -660,8 +661,8 @@ def damp_one_halo(k: ArrayLike, p_1h: ArrayLike, k_star: ArrayLike) -> Array:
 def _resolve_one_halo_damping(
     grid: CosmologyGrid, one_halo_damping: bool | ArrayLike
 ) -> Array | None:
-    if isinstance(one_halo_damping, bool):
-        return hmcode2020_kstar(grid, use_cb=True) if one_halo_damping else None
+    if isinstance(one_halo_damping, (bool, np.bool_)):
+        return hmcode2020_kstar(grid, use_cb=True) if bool(one_halo_damping) else None
     if one_halo_damping is None:
         raise TypeError(
             "one_halo_damping must be a bool or non-negative k_star array/scalar, got None."
@@ -673,7 +674,13 @@ def _resolve_one_halo_damping(
                 f"one_halo_damping k_star must be finite and >= 0, got {one_halo_damping!r}."
             )
         return jnp.asarray(val, dtype=jnp.float64)
-    ks = jnp.asarray(one_halo_damping, dtype=jnp.float64)
+    ks_raw_in = jnp.asarray(one_halo_damping)
+    if jnp.issubdtype(ks_raw_in.dtype, jnp.bool_):
+        raise TypeError(
+            "one_halo_damping received a boolean array/tracer; pass bool values via "
+            "jax.jit(..., static_argnames=('one_halo_damping',)) or pass a numeric k_star."
+        )
+    ks = ks_raw_in.astype(jnp.float64)
     if ks.ndim != 0 and ks.shape != (grid.Nz,) and ks.shape != (grid.Nk, grid.Nz):
         raise ValueError(
             f"one_halo_damping k_star must be scalar, (Nz,)={(grid.Nz,)}, or "
@@ -791,10 +798,11 @@ def one_halo_power_spectrum(
     Cross ``cen-cen`` convention (Option B):
         For distinct discrete x discrete cross-spectra (e.g., ``g x I``),
         ``include_cross_cen_cen=False`` (default) excludes the ``k``-independent
-        ``cen-cen`` zero-lag term so all zero-lag same-galaxy overlap (central +
-        same-subhalo satellite) is absorbed cleanly into the free cross shot
-        noise ``S^{g nu}``. Pass ``include_cross_cen_cen=True`` for
-        ``DopplerCIB`` Eq. A13 / legacy ``PkBuilder`` parity.
+        ``cen-cen`` zero-lag term (central same-galaxy overlap is absorbed into
+        the free cross shot noise ``S^{g nu}``; same-subhalo satellite overlap
+        remains inside the profile-weighted ``ss`` term). Pass
+        ``include_cross_cen_cen=True`` for ``DopplerCIB`` Eq. A13 / legacy
+        ``PkBuilder`` parity.
 
     Output shape:
         - ``squeeze=False``: ``(N_a, N_b, Nk, Nz)``.
@@ -969,7 +977,7 @@ def power_spectrum_3d(
         exact ``DopplerCIB`` Eq. A13 / legacy ``PkBuilder`` parity. When
         wrapping ``power_spectrum_3d`` with ``jax.jit(..., static_argnames=...)``
         and passing ``bool`` ``one_halo_damping``, include ``"one_halo_damping"``
-        in ``static_argnames`` (otherwise JAX traces ``True`` as scalar ``1.0``).
+        in ``static_argnames`` (traced boolean arrays raise ``TypeError``).
 
     Auto vs. cross contract:
         Pass ``tracer_b=None`` (recommended for auto-spectra and multi-channel
@@ -981,9 +989,11 @@ def power_spectrum_3d(
         multi-channel ``CIBTracer`` for ``nu x nu'``.
 
     Discrete x discrete cross ``cen-cen`` convention (Option B):
-        ``include_cross_cen_cen=False`` (default) excludes the ``cen-cen``
-        zero-lag term from ``P_gI^{1h}`` so all zero-lag same-galaxy overlap is
-        absorbed into the free cross shot-noise parameter ``S^{g nu}``.
+        ``include_cross_cen_cen=False`` (default) excludes the ``k``-independent
+        ``cen-cen`` zero-lag term from ``P_gI^{1h}`` (central same-galaxy
+        overlap is absorbed into the free cross shot-noise parameter
+        ``S^{g nu}``; same-subhalo satellite overlap remains inside the
+        profile-weighted ``ss`` term).
 
     Output shape:
         ``(N_a, N_b, Nk, Nz)`` when ``squeeze=False``; single-channel axes
@@ -1007,7 +1017,7 @@ def power_spectrum_3d(
         )
 
     if is_nl_a and is_nl_b:
-        if not isinstance(one_halo_damping, bool):
+        if not isinstance(one_halo_damping, (bool, np.bool_)):
             _resolve_one_halo_damping(grid, one_halo_damping)
         if hmalpha is not None:
             _resolve_hmalpha(hmalpha, warn_default=False, stacklevel=2)
@@ -1022,7 +1032,7 @@ def power_spectrum_3d(
             p_tot_4d = _safe_sqrt_prod(pk_a, pk_b, require_pos=True)[None, None, :, :]
         p_1h_4d, p_2h_4d, decomp = jnp.zeros_like(p_tot_4d), p_tot_4d, "nonlinear_field"
     elif is_nl_a or is_nl_b:
-        if not isinstance(one_halo_damping, bool):
+        if not isinstance(one_halo_damping, (bool, np.bool_)):
             _resolve_one_halo_damping(grid, one_halo_damping)
         if hmalpha is not None:
             _resolve_hmalpha(hmalpha, warn_default=False, stacklevel=2)
