@@ -18,18 +18,40 @@ Conventions
   halo model at high ``k`` because ``b_eff^X`` omits satellite ``u(k)`` and 1h
   cross-terms); ``continuous x halofit`` raises ``ValueError``.
 - Auto vs. cross contract: pass ``tracer_b=None`` (canonical) or explicit
-  ``is_auto=True`` for auto-spectra. When ``tracer_b is not None`` and
-  ``is_auto is None``, the pair defaults to **cross** (``is_auto=False``) —
-  including after ``jax.jit``/``jax.vmap``/``tree_map`` unflattening — and
-  passing the exact same Python object ``(tr, tr)`` with ``is_auto=None``
-  raises ``ValueError`` to prevent silent auto/cross confusion.
-- Transition smoothing defaults to ``DEFAULT_HMALPHA = 0.7`` (Yan+2023 /
-  HMCode) with a ``UserWarning`` when ``hmalpha=None``. Pass ``1.0`` for plain
-  ``P_1h + P_2h`` (DopplerCIB / legacy ``PkBuilder``). Note that without low-``k``
-  1-halo damping, ``hmalpha = 0.7`` boosts the linear-scale white-noise tail
-  (e.g., ``+11.8%`` for ELG ``P_gg``, ``+10.2%`` for 353 GHz ``P_II``, and
-  ``+6.1%`` for ``P_mm`` at ``k = 1e-3 cMpc^-1, z ~ 1``; ``+17.5%`` vs
-  ``mead2020`` at ``z = 0.05``).
+  ``is_auto=True`` for auto-spectra. For multi-band ``CIBTracer`` ``nu x nu'``
+  auto-spectra, always prefer a single multi-channel ``CIBTracer`` with
+  ``tracer_b=None`` (separate single-band objects require ``is_auto=True``,
+  which only succeeds for separable SEDs). When ``tracer_b is not None`` and
+  ``is_auto is None``:
+  - if both kernels are ``discrete`` and ``type(tracer_a) is type(tracer_b)``
+    (e.g., ``GalaxyTracer x GalaxyTracer`` or ``CIBTracer x CIBTracer``), a
+    ``ValueError`` is raised identically under eager, ``jax.jit``, ``jax.vmap``,
+    and ``tree_map``; pass ``tracer_b=None``, ``is_auto=True``, or
+    ``is_auto=False`` explicitly.
+  - unambiguous pairs (e.g., ``GalaxyTracer x CIBTracer``, discrete x
+    continuous, continuous x continuous) default to cross (``is_auto=False``).
+- Discrete x discrete cross cen-cen convention (Option B):
+  ``include_cross_cen_cen=False`` (default) excludes the ``k``-independent
+  ``cen-cen`` zero-lag term from ``P_gI^{1h}`` so all zero-lag same-galaxy
+  overlap (central + same-subhalo satellite) is absorbed cleanly into the free
+  cross shot-noise parameter ``S^{g nu}`` with zero double-counting. Pass
+  ``include_cross_cen_cen=True`` (with ``hmalpha=1.0, one_halo_damping=False``)
+  to reproduce ``DopplerCIB`` Eq. A13 / legacy ``PkBuilder``.
+- Transition smoothing & low-``k`` 1-halo damping: defaults to
+  ``DEFAULT_HMALPHA = 0.7`` (Yan+2023 / HMCode convention matching Halofit,
+  emitting a ``UserWarning`` when ``hmalpha=None``) **together with**
+  HMCode-2020 low-``k`` 1-halo damping (``one_halo_damping=True``; Mead,
+  Brieden, Tröster & Heymans 2021, MNRAS 502, 1401–1422, arXiv:2009.01858,
+  Section 4.3 & Table 2):
+  ``P_1h^damped(k, z) = ((k/k_*)^4 / (1 + (k/k_*)^4)) * P_1h(k, z)``, with
+  ``k_*(z) = 0.05618 * sigma_{8,cb}(z)^(-1.013) * h cMpc^-1``.
+  Without this damping, ``hmalpha = 0.7`` boosts the linear-scale white-noise
+  tail at ``k = 1e-3 cMpc^-1`` by ``~3–19%`` relative to pure 2-halo
+  (``~3–13%`` relative to undamped ``hmalpha = 1.0`` total) for fiducial
+  ELG/CIB setups. Note that Yan et al. (2023, arXiv:2310.10848) did not
+  include this low-``k`` damping term. Pass
+  ``hmalpha=1.0, one_halo_damping=False`` for plain undamped ``P_1h + P_2h``
+  (DopplerCIB / legacy ``PkBuilder``).
 - Same-structure requirement: callers must pass the **same**
   :class:`HaloStructure` used to construct continuous ``halo_model`` tracers
   (whose unresolved low-mass counterterm ``i2h_counterterm`` depends on
@@ -49,7 +71,7 @@ from jax.typing import ArrayLike
 import numpy as np
 
 from ..cosmology.grid import CosmologyGrid
-from ..halo.structure import HaloStructure
+from ..halo.structure import HaloStructure, sigma_R
 from ..numerics.config import enable_x64
 from ..tracers.base import (
     Tracer,
@@ -62,6 +84,12 @@ enable_x64()
 
 DEFAULT_HMALPHA: float = 0.7
 VALID_DECOMPOSITIONS: tuple[str, ...] = ("halo_model", "nonlinear_field")
+# Mead, Brieden, Tröster & Heymans (2021, MNRAS 502, 1401–1422, arXiv:2009.01858,
+# Section 4.3 & Table 2): HMCode-2020 large-scale 1-halo damping scale
+#   k_*(z) = 0.05618 * sigma_{8,cc}(z)^(-1.013) h cMpc^-1.
+_HMCODE2020_KSTAR_COEFF: float = 0.05618  # [h cMpc^-1]
+_HMCODE2020_KSTAR_EXP: float = -1.013
+_HMCODE2020_R8_H_INV_MPC: float = 8.0  # [cMpc / h]
 _LOG_DBL_MAX: float = float(math.log(np.finfo(np.float64).max))  # ~709.7827
 _LOG_DBL_MIN_SAFE: float = -745.0  # exp(-745) ~ 5e-324 (avoid underflow NaN in grad)
 
@@ -107,21 +135,33 @@ def _resolve_hmalpha(
     hmalpha: ArrayLike | None,
     *,
     warn_default: bool,
+    damping_active: bool = False,
     stacklevel: int,
 ) -> tuple[Array, bool]:
     if isinstance(hmalpha, bool):
         raise TypeError(f"hmalpha must be a positive real number or None, got bool {hmalpha!r}.")
     if hmalpha is None:
         if warn_default:
-            warnings.warn(
-                f"Using default hmalpha={DEFAULT_HMALPHA} for 1h-2h transition smoothing "
-                "(Yan+2023 / HMCode convention matching Halofit; note this boosts the "
-                "undamped low-k 1h white-noise tail by ~3-12% at k=1e-3 cMpc^-1, z~1). "
-                "Pass hmalpha=1.0 explicitly for plain P_1h + P_2h (DopplerCIB / legacy "
-                f"PkBuilder parity) or hmalpha={DEFAULT_HMALPHA} explicitly to silence.",
-                UserWarning,
-                stacklevel=stacklevel,
-            )
+            if damping_active:
+                msg = (
+                    f"Using default hmalpha={DEFAULT_HMALPHA} for 1h-2h transition smoothing "
+                    "(Yan+2023 / HMCode convention matching Halofit) with Mead+2021 Sec. 4.3 "
+                    "low-k 1-halo damping (one_halo_damping=True, arXiv:2009.01858). Pass "
+                    "hmalpha=1.0, one_halo_damping=False explicitly for plain undamped "
+                    "P_1h + P_2h (DopplerCIB / legacy PkBuilder parity) or "
+                    f"hmalpha={DEFAULT_HMALPHA} explicitly to silence."
+                )
+            else:
+                msg = (
+                    f"Using default hmalpha={DEFAULT_HMALPHA} for 1h-2h transition smoothing "
+                    "(Yan+2023 / HMCode convention matching Halofit) WITHOUT low-k 1-halo "
+                    "damping; this boosts the linear-scale white-noise tail at k=1e-3 cMpc^-1 "
+                    "by ~3-19% relative to pure 2-halo (~3-13% vs undamped hmalpha=1.0 total) "
+                    "for fiducial ELG/CIB setups. Enable one_halo_damping=True (Mead+2021 "
+                    "Sec. 4.3) to suppress this tail, pass hmalpha=1.0 explicitly for plain "
+                    f"P_1h + P_2h, or pass hmalpha={DEFAULT_HMALPHA} explicitly to silence."
+                )
+            warnings.warn(msg, UserWarning, stacklevel=stacklevel)
         return jnp.asarray(DEFAULT_HMALPHA, dtype=jnp.float64), False
     if isinstance(hmalpha, (int, float)):
         val = float(hmalpha)
@@ -211,12 +251,15 @@ def _resolve_pair_and_auto(
 ) -> tuple[Tracer, bool, bool]:
     """Return ``(resolved_tracer_b, effective_is_auto, same_object)``.
 
-    Explicit contract matching eager, ``jax.jit``, and ``jax.vmap``:
+    Explicit contract identical under eager, ``jax.jit``, ``jax.vmap``, and
+    ``tree_map``:
     - ``tracer_b is None`` -> auto (rejects ``is_auto=False``).
-    - ``tracer_b is not None`` and ``is_auto is None`` -> defaults to cross
-      (``eff_auto=False``), and raises ``ValueError`` if ``tracer_a is tracer_b``
-      (unless ``allow_implicit_same=True`` for ``two_halo_power_spectrum`` where
-      auto and cross share the identical formula).
+    - ``tracer_b is not None`` and ``is_auto is None``:
+      - raises ``ValueError`` if both kernels are ``discrete`` and
+        ``type(tracer_a) is type(tracer_b)`` (unless ``allow_implicit_same=True``
+        for ``two_halo_power_spectrum`` where auto and cross share the exact
+        same formula);
+      - otherwise defaults to cross (``eff_auto=False``).
     """
     if is_auto is not None and not isinstance(is_auto, bool):
         raise TypeError(f"is_auto must be a bool or None, got {is_auto!r}.")
@@ -226,12 +269,19 @@ def _resolve_pair_and_auto(
         return tracer_a, True, True
     same_obj = tracer_a is tracer_b
     if is_auto is None:
-        if same_obj and not allow_implicit_same:
+        if (
+            not allow_implicit_same
+            and tracer_a.kind == "discrete"
+            and tracer_b.kind == "discrete"
+            and type(tracer_a) is type(tracer_b)
+        ):
             raise ValueError(
-                f"Ambiguous auto vs. cross pair: the same tracer object {tracer_a.name!r} "
-                "was passed for both tracer_a and tracer_b with is_auto=None. Pass "
-                "tracer_b=None (recommended for jit/vmap) or is_auto=True for an "
-                "auto-spectrum, or is_auto=False for a cen-cen-included cross-spectrum."
+                f"Ambiguous auto vs. cross pair: two discrete tracers of type "
+                f"{type(tracer_a).__name__} ({tracer_a.name!r}, {tracer_b.name!r}) "
+                "were passed with is_auto=None. Pass tracer_b=None (recommended for "
+                "auto-spectra and multi-channel CIBTracer nu x nu'), is_auto=True "
+                "for an auto-spectrum, or is_auto=False for a cross-spectrum "
+                "between distinct discrete populations (e.g., ELG x LRG)."
             )
         return tracer_b, False, same_obj
 
@@ -463,6 +513,180 @@ def _combine_1h_2h_impl(
     return jnp.where(bad_res, jnp.nan, jnp.where(both_zero, zero_branch, safe_res))
 
 
+def hmcode2020_kstar(grid: CosmologyGrid, *, use_cb: bool = True) -> Array:
+    """Compute the HMCode-2020 low-``k`` 1-halo damping scale ``k_*(z)``.
+
+    Implements Mead, Brieden, Tröster & Heymans (2021, *MNRAS* 502, 1401–1422,
+    ``arXiv:2009.01858``, Section 4.3 *"Large-scale damping of the one-halo
+    term"* and Table 2):
+
+    .. math::
+
+        k_*(z) = 0.05618\\,\\sigma_{8,\\mathrm{cb}}(z)^{-1.013}\\,h\\,\\mathrm{cMpc}^{-1}
+
+    In a standard halo model, the 1-halo term approaches a constant white-noise
+    plateau as ``k -> 0``, violating mass and momentum conservation on linear
+    scales. When combined with a transition exponent ``hmalpha < 1`` (such as
+    ``DEFAULT_HMALPHA = 0.7``), that undamped plateau amplifies linear-scale
+    power by ``~3–19%`` at ``k = 1e-3 cMpc^-1``. Applying the Mead+2021 §4.3
+    damping factor ``(k/k_*)^4 / (1 + (k/k_*)^4)`` suppresses the unphysical
+    ``k -> 0`` 1-halo tail while preserving ``k >= k_*`` clustering.
+
+    Uses ``use_cb=True`` (CDM+baryon linear ``P_cb``) by default to match
+    HMCode-2020's ``sigma_{8,cc}`` collapse prescription on massive-neutrino
+    cosmologies. ``k / k_*(z)`` is strictly invariant under ``use_little_h``.
+
+    Note:
+        Yan et al. (2023, ``arXiv:2310.10848``) did not include this low-``k``
+        1-halo damping term.
+
+    Args:
+        grid: :class:`CosmologyGrid` supplying ``k``, ``z``, ``h``, ``w_lnk``,
+            and linear power spectra.
+        use_cb: If ``True`` (default), compute ``sigma_8(z)`` from
+            ``grid.pk_cb_grid``; if ``False``, use total-matter ``pk_grid``.
+
+    Returns:
+        Damping wavenumber ``k_*(z)`` of shape ``(Nz,)`` in active grid units
+        (``cMpc^-1`` when ``use_little_h=False``, ``h cMpc^-1`` when ``True``).
+    """
+    if not isinstance(use_cb, bool):
+        raise TypeError(f"use_cb must be a bool, got {use_cb!r}.")
+    safe_h, bad_h = _safe_pos_finite(grid.h, fill=1.0)
+    # Sanitize non-finite P(k, z) slices before sigma_R so reverse-mode VJPs
+    # stay exact 0.0 (never NaN) on bad redshift columns while keeping primal NaN.
+    pk_arr = jnp.asarray(grid.matter_pk_grid(use_cb=use_cb), dtype=jnp.float64)
+    pk_safe, bad_pk = _safe_finite(pk_arr, fill=0.0)
+    bad_pk_z = jnp.any(bad_pk, axis=0)
+    safe_grid = (
+        grid.with_overrides(pk_cb_grid=pk_safe, pk_nl_grid=None)
+        if use_cb
+        else grid.with_overrides(pk_grid=pk_safe, pk_nl_grid=None)
+    )
+    r8 = (
+        jnp.asarray([_HMCODE2020_R8_H_INV_MPC], dtype=jnp.float64)
+        if grid.use_little_h
+        else jnp.asarray([_HMCODE2020_R8_H_INV_MPC], dtype=jnp.float64) / safe_h
+    )
+    sig8 = sigma_R(r8, safe_grid, use_cb=use_cb)[0]
+    safe_sig8, bad_s = _safe_pos_finite(sig8, fill=1.0)
+    kstar_h = _HMCODE2020_KSTAR_COEFF * jnp.exp(
+        _HMCODE2020_KSTAR_EXP * jnp.log(safe_sig8)
+    )
+    kstar = kstar_h if grid.use_little_h else kstar_h * safe_h
+    bad = (
+        bad_pk_z
+        | (bad_s if grid.use_little_h else (bad_s | bad_h))
+        | (~jnp.isfinite(jax.lax.stop_gradient(kstar)))
+    )
+    return jnp.where(bad, jnp.nan, kstar)
+
+
+def damp_one_halo(k: ArrayLike, p_1h: ArrayLike, k_star: ArrayLike) -> Array:
+    """Apply Mead+2021 §4.3 large-scale damping to a 1-halo power spectrum.
+
+    Evaluates:
+
+    .. math::
+
+        P_{1\\mathrm{H}}^{\\mathrm{damped}}(k, z)
+            = \\frac{(k / k_*)^4}{1 + (k / k_*)^4}\\,P_{1\\mathrm{H}}(k, z)
+
+    following Mead, Brieden, Tröster & Heymans (2021, *MNRAS* 502, 1401–1422,
+    ``arXiv:2009.01858``, Section 4.3). Uses branch-balanced evaluation
+    (``r^4 / (1 + r^4)`` for ``k <= k_*`` and ``1 / (1 + q^4)`` with
+    ``q = k_* / k`` for ``k > k_*``, ordered by ``stop_gradient``) so there is
+    zero overflow/underflow across ``1e±300`` and zero AD kink at ``k == k_*``.
+
+    Args:
+        k: Wavenumber ``k`` (scalar, 1D ``(Nk,)`` matching ``p_1h.shape[-2]``
+            when ``p_1h.ndim >= 2``, or broadcastable array) in units matching
+            ``k_star``. Must be finite and ``>= 0``.
+        p_1h: 1-halo power spectrum ``P_{1h}`` of arbitrary shape.
+        k_star: Damping scale ``k_*`` (scalar, 1D ``(Nz,)`` matching
+            ``p_1h.shape[-1]`` when ``p_1h.ndim >= 2``, or broadcastable array)
+            in units matching ``k``. Must be finite and ``>= 0`` (``k = k_* = 0``
+            yields ``NaN``).
+
+    Returns:
+        Damped 1-halo power spectrum with the broadcasted shape of ``p_1h``,
+        ``k``, and ``k_star`` in ``float64``.
+    """
+    k_arr = jnp.asarray(k, dtype=jnp.float64)
+    p_arr = jnp.asarray(p_1h, dtype=jnp.float64)
+    ks_arr = jnp.asarray(k_star, dtype=jnp.float64)
+    if p_arr.ndim >= 2:
+        if k_arr.ndim == 1:
+            if k_arr.shape[0] != p_arr.shape[-2]:
+                raise ValueError(
+                    f"1D k length ({k_arr.shape[0]}) must match p_1h.shape[-2] "
+                    f"({p_arr.shape[-2]})."
+                )
+            k_arr = k_arr[:, None]
+        if ks_arr.ndim == 1:
+            if ks_arr.shape[0] != p_arr.shape[-1]:
+                raise ValueError(
+                    f"1D k_star length ({ks_arr.shape[0]}) must match p_1h.shape[-1] "
+                    f"({p_arr.shape[-1]})."
+                )
+            ks_arr = ks_arr[None, :]
+
+    k_raw, ks_raw = jax.lax.stop_gradient(k_arr), jax.lax.stop_gradient(ks_arr)
+    bad_k = (~jnp.isfinite(k_raw)) | (k_raw < 0.0)
+    bad_ks = (~jnp.isfinite(ks_raw)) | (ks_raw < 0.0)
+    both_zero = (~bad_k) & (~bad_ks) & (k_raw == 0.0) & (ks_raw == 0.0)
+    bad_d = bad_k | bad_ks | both_zero
+
+    k_le_ks = k_raw <= ks_raw
+    lo_mask = k_le_ks & (~bad_d)
+    hi_mask = (~k_le_ks) & (~bad_d)
+
+    r = jnp.where(lo_mask, k_arr, 0.0) / jnp.where(lo_mask, ks_arr, 1.0)
+    r2 = r * r
+    r4 = r2 * r2
+    d_lo = r4 / (1.0 + r4)
+
+    q = jnp.where(hi_mask, ks_arr, 0.0) / jnp.where(hi_mask, k_arr, 1.0)
+    q2 = q * q
+    q4 = q2 * q2
+    d_hi = 1.0 / (1.0 + q4)
+
+    d_safe = jnp.where(bad_d, 0.0, jnp.where(k_le_ks, d_lo, d_hi))
+    p_safe, bad_p = _safe_finite(p_arr, fill=0.0)
+    out, bad_out = _safe_mul(d_safe, p_safe, bad_d, bad_p)
+    return jnp.where(bad_out, jnp.nan, out)
+
+
+def _resolve_one_halo_damping(
+    grid: CosmologyGrid, one_halo_damping: bool | ArrayLike
+) -> Array | None:
+    if isinstance(one_halo_damping, bool):
+        return hmcode2020_kstar(grid, use_cb=True) if one_halo_damping else None
+    if one_halo_damping is None:
+        raise TypeError(
+            "one_halo_damping must be a bool or non-negative k_star array/scalar, got None."
+        )
+    if isinstance(one_halo_damping, (int, float)):
+        val = float(one_halo_damping)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(
+                f"one_halo_damping k_star must be finite and >= 0, got {one_halo_damping!r}."
+            )
+        return jnp.asarray(val, dtype=jnp.float64)
+    ks = jnp.asarray(one_halo_damping, dtype=jnp.float64)
+    if ks.ndim != 0 and ks.shape != (grid.Nz,) and ks.shape != (grid.Nk, grid.Nz):
+        raise ValueError(
+            f"one_halo_damping k_star must be scalar, (Nz,)={(grid.Nz,)}, or "
+            f"(Nk, Nz)={(grid.Nk, grid.Nz)}, got shape {ks.shape}."
+        )
+    ks_raw = jax.lax.stop_gradient(ks)
+    _check_concrete(
+        (~jnp.isfinite(ks_raw)) | (ks_raw < 0.0),
+        "one_halo_damping k_star must be finite and >= 0.",
+    )
+    return ks
+
+
 def combine_1h_2h(
     p_1h: ArrayLike, p_2h: ArrayLike, hmalpha: ArrayLike | None = None
 ) -> Array:
@@ -481,7 +705,9 @@ def combine_1h_2h(
           exact ``(1, 1, 0)``, while the mixed 2nd partial ``d^2/(dp_2 dalpha)``
           is clamped synthetically to ``-1.0`` (true limit is ``-inf``).
     """
-    alpha, is_one = _resolve_hmalpha(hmalpha, warn_default=True, stacklevel=2)
+    alpha, is_one = _resolve_hmalpha(
+        hmalpha, warn_default=True, damping_active=False, stacklevel=2
+    )
     return _combine_1h_2h_impl(p_1h, p_2h, alpha, is_concrete_one=is_one)
 
 
@@ -546,20 +772,39 @@ def one_halo_power_spectrum(
     tracer_b: Tracer | None = None,
     *,
     is_auto: bool | None = None,
+    include_cross_cen_cen: bool = False,
     squeeze: bool = True,
 ) -> Array:
     """1-halo 3D power spectrum ``P^{1h}_{AB}(k, z)`` [``cMpc^3`` or ``(cMpc/h)^3``].
 
-    Pass ``tracer_b=None`` (recommended under ``jit``/``vmap``) or explicit
-    ``is_auto=True`` for auto-spectra. Passing the same object ``(tr, tr)`` with
-    ``is_auto=None`` raises ``ValueError``; distinct objects with ``is_auto=None``
-    always compute the cen-cen-included cross-spectrum.
+    This function returns the **raw (undamped)** 1-halo spectrum; apply
+    :func:`damp_one_halo` (or call :func:`power_spectrum_3d` with its default
+    ``one_halo_damping=True``) for HMCode-2020 low-``k`` damping.
+
+    Auto vs. cross contract:
+        Pass ``tracer_b=None`` (recommended for auto-spectra and multi-channel
+        ``CIBTracer`` ``nu x nu'``) or explicit ``is_auto=True``/``False``.
+        Passing two discrete tracers of the same class (e.g., ``GalaxyTracer``
+        or ``CIBTracer``) with ``is_auto=None`` raises ``ValueError``
+        identically under eager, ``jax.jit``, ``jax.vmap``, and ``tree_map``.
+
+    Cross ``cen-cen`` convention (Option B):
+        For distinct discrete x discrete cross-spectra (e.g., ``g x I``),
+        ``include_cross_cen_cen=False`` (default) excludes the ``k``-independent
+        ``cen-cen`` zero-lag term so all zero-lag same-galaxy overlap (central +
+        same-subhalo satellite) is absorbed cleanly into the free cross shot
+        noise ``S^{g nu}``. Pass ``include_cross_cen_cen=True`` for
+        ``DopplerCIB`` Eq. A13 / legacy ``PkBuilder`` parity.
 
     Output shape:
         - ``squeeze=False``: ``(N_a, N_b, Nk, Nz)``.
         - ``squeeze=True``: squeezes single-channel axes via
           ``Tracer.is_multichannel`` (1-band ``CIBTracer`` retains its axis).
     """
+    if not isinstance(include_cross_cen_cen, bool):
+        raise TypeError(
+            f"include_cross_cen_cen must be a bool, got {include_cross_cen_cen!r}."
+        )
     tb, eff_auto, same_obj = _resolve_pair_and_auto(tracer_a, tracer_b, is_auto)
     ka = _validate_tracer_grid(grid, tracer_a)
     kb = ka if same_obj else _validate_tracer_grid(grid, tb)
@@ -569,6 +814,12 @@ def one_halo_power_spectrum(
             "tracers. Use power_spectrum_3d(...) (Option ii-clean) or matter_model='halo_model'."
         )
     if ka.kind == "discrete" and kb.kind == "discrete" and eff_auto:
+        if include_cross_cen_cen:
+            raise ValueError(
+                "include_cross_cen_cen=True is invalid for discrete auto-spectra "
+                "(is_auto=True); central-central self-pairs are always excluded from "
+                "auto-spectra."
+            )
         p_4d = (
             tracer_one_halo_auto_power(grid, tracer_a)
             if same_obj
@@ -594,12 +845,15 @@ def one_halo_power_spectrum(
         a_ua, bad_aua = _safe_mul(safe_hmf_wm[None, :, :], u_a, no_bad_ua, bad_ua)
         a_ub, bad_aub = _safe_mul(safe_hmf_wm[None, :, :], u_b, no_bad_ub, bad_ub)
         a_uab, bad_auab = _safe_mul(a_ua, u_b, bad_aua, bad_ub)
-        cc = jnp.einsum("mz,amz,bmz->abz", safe_hmf_wm, wc_a, wc_b)[:, :, None, :]
         cs = jnp.einsum("amz,bmz,kmz->abkz", wc_a, ws_b, a_ub, optimize=[(1, 2), (0, 1)])
         sc = jnp.einsum("amz,bmz,kmz->abkz", ws_a, wc_b, a_ua, optimize=[(0, 2), (0, 1)])
         opt_ss = [(0, 2), (0, 1)] if ws_a.shape[0] <= ws_b.shape[0] else [(1, 2), (0, 1)]
         ss = jnp.einsum("amz,bmz,kmz->abkz", ws_a, ws_b, a_uab, optimize=opt_ss)
-        out = cc + cs + sc + ss
+        if include_cross_cen_cen:
+            cc = jnp.einsum("mz,amz,bmz->abz", safe_hmf_wm, wc_a, wc_b)[:, :, None, :]
+            out = cc + cs + sc + ss
+        else:
+            out = cs + sc + ss
         bad_out = (
             jnp.any(bad_wca | bad_wsa, axis=1)[:, None, None, :]
             | jnp.any(bad_wcb | bad_wsb, axis=1)[None, :, None, :]
@@ -694,27 +948,51 @@ def power_spectrum_3d(
     structure: HaloStructure | None = None,
     hmalpha: ArrayLike | None = None,
     is_auto: bool | None = None,
+    include_cross_cen_cen: bool = False,
+    one_halo_damping: bool | ArrayLike = True,
     squeeze: bool = True,
 ) -> PowerSpectrum3D:
     """Compute ``PowerSpectrum3D`` for any ``(tracer_a, tracer_b)`` pair.
 
-    Handles halo-model pairs (with ``DEFAULT_HMALPHA = 0.7`` + ``UserWarning``
-    when ``hmalpha=None``), ``halofit x halofit`` (``P_mm^nl``), and Option
-    ``ii-clean`` ``discrete x halofit`` (``b_eff^X sqrt(P_cb/P_mm) P_mm^nl``,
-    no 1h term; linear/quasi-linear scales ``k <= 0.1-0.2 cMpc^-1``). Raises
-    ``ValueError`` for ``continuous x halofit``.
+    Handles halo-model pairs (default ``DEFAULT_HMALPHA = 0.7`` + ``UserWarning``
+    when ``hmalpha=None``, with Mead+2021 §4.3 low-``k`` 1-halo damping enabled
+    by default via ``one_halo_damping=True``; see :func:`hmcode2020_kstar`),
+    ``halofit x halofit`` (``P_mm^nl``), and Option ``ii-clean``
+    ``discrete x halofit`` (``b_eff^X sqrt(P_cb/P_mm) P_mm^nl``, no 1h term;
+    linear/quasi-linear scales ``k <= 0.1-0.2 cMpc^-1``). Raises ``ValueError``
+    for ``continuous x halofit``.
+
+    Note:
+        Yan et al. (2023, ``arXiv:2310.10848``) did not include the Mead+2021
+        §4.3 (``arXiv:2009.01858``) low-``k`` 1-halo damping term. Pass
+        ``hmalpha=1.0, one_halo_damping=False, include_cross_cen_cen=True`` for
+        exact ``DopplerCIB`` Eq. A13 / legacy ``PkBuilder`` parity. When
+        wrapping ``power_spectrum_3d`` with ``jax.jit(..., static_argnames=...)``
+        and passing ``bool`` ``one_halo_damping``, include ``"one_halo_damping"``
+        in ``static_argnames`` (otherwise JAX traces ``True`` as scalar ``1.0``).
 
     Auto vs. cross contract:
-        Pass ``tracer_b=None`` (recommended under ``jax.jit``/``jax.vmap``) or
-        explicit ``is_auto=True`` for auto-spectra. Passing the exact same
-        object ``(tr, tr)`` with ``is_auto=None`` raises ``ValueError``;
-        distinct tracer objects with ``is_auto=None`` always compute the
-        cen-cen-included cross-spectrum (including after ``tree_map``).
+        Pass ``tracer_b=None`` (recommended for auto-spectra and multi-channel
+        ``CIBTracer`` ``nu x nu'``) or explicit ``is_auto=True``/``False``.
+        Passing two discrete tracers of the same class with ``is_auto=None``
+        raises ``ValueError`` identically under eager, ``jax.jit``, ``jax.vmap``,
+        and ``tree_map``. Separate single-band ``CIBTracer`` objects require
+        ``is_auto=True`` (which only works for separable SEDs); prefer a single
+        multi-channel ``CIBTracer`` for ``nu x nu'``.
+
+    Discrete x discrete cross ``cen-cen`` convention (Option B):
+        ``include_cross_cen_cen=False`` (default) excludes the ``cen-cen``
+        zero-lag term from ``P_gI^{1h}`` so all zero-lag same-galaxy overlap is
+        absorbed into the free cross shot-noise parameter ``S^{g nu}``.
 
     Output shape:
         ``(N_a, N_b, Nk, Nz)`` when ``squeeze=False``; single-channel axes
         squeezed via ``Tracer.is_multichannel`` when ``squeeze=True``.
     """
+    if not isinstance(include_cross_cen_cen, bool):
+        raise TypeError(
+            f"include_cross_cen_cen must be a bool, got {include_cross_cen_cen!r}."
+        )
     tb, eff_auto, same_obj = _resolve_pair_and_auto(tracer_a, tracer_b, is_auto)
     ka = _validate_tracer_grid(grid, tracer_a)
     kb = ka if same_obj else _validate_tracer_grid(grid, tb)
@@ -729,6 +1007,8 @@ def power_spectrum_3d(
         )
 
     if is_nl_a and is_nl_b:
+        if not isinstance(one_halo_damping, bool):
+            _resolve_one_halo_damping(grid, one_halo_damping)
         if hmalpha is not None:
             _resolve_hmalpha(hmalpha, warn_default=False, stacklevel=2)
         assert ka.pk_nl is not None and kb.pk_nl is not None
@@ -742,6 +1022,8 @@ def power_spectrum_3d(
             p_tot_4d = _safe_sqrt_prod(pk_a, pk_b, require_pos=True)[None, None, :, :]
         p_1h_4d, p_2h_4d, decomp = jnp.zeros_like(p_tot_4d), p_tot_4d, "nonlinear_field"
     elif is_nl_a or is_nl_b:
+        if not isinstance(one_halo_damping, bool):
+            _resolve_one_halo_damping(grid, one_halo_damping)
         if hmalpha is not None:
             _resolve_hmalpha(hmalpha, warn_default=False, stacklevel=2)
         disc_tr, nl_tr = (tb, tracer_a) if is_nl_a else (tracer_a, tb)
@@ -766,11 +1048,24 @@ def power_spectrum_3d(
         p_1h_4d, p_2h_4d, decomp = jnp.zeros_like(p_tot_4d), p_tot_4d, "nonlinear_field"
     else:
         struct = _validate_structure(grid, structure, tracer_a=tracer_a, tracer_b=None if same_obj else tb)
-        alpha, is_one = _resolve_hmalpha(hmalpha, warn_default=True, stacklevel=2)
+        k_star = _resolve_one_halo_damping(grid, one_halo_damping)
+        alpha, is_one = _resolve_hmalpha(
+            hmalpha,
+            warn_default=True,
+            damping_active=(k_star is not None),
+            stacklevel=2,
+        )
         second_arg = None if (same_obj and eff_auto) else tb
         p_1h_4d = one_halo_power_spectrum(
-            grid, tracer_a, second_arg, is_auto=eff_auto, squeeze=False
+            grid,
+            tracer_a,
+            second_arg,
+            is_auto=eff_auto,
+            include_cross_cen_cen=include_cross_cen_cen,
+            squeeze=False,
         )
+        if k_star is not None:
+            p_1h_4d = damp_one_halo(grid.k, p_1h_4d, k_star)
         p_2h_4d = two_halo_power_spectrum(
             grid, struct, tracer_a, second_arg, squeeze=False
         )

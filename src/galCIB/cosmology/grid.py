@@ -490,9 +490,11 @@ class CosmologyGrid:
           content also changed beyond unit rescaling.
         - ``pk_nl_grid`` drop rule -> automatically dropped with a
           ``UserWarning`` whenever ``k``, ``z``, ``pk_grid``, ``pk_cb_grid``,
-          ``H0``, ``Om0``, ``Ode0``, ``Ok0``, ``Ob_z``, ``Ocb0``, ``Onu0``,
-          ``Hz``, or ``mnu`` are overridden without passing a new
-          ``pk_nl_grid``.
+          ``H0``, ``Om0``, ``Ode0``, ``Ok0``, ``Ob_z``, ``Om_z``, ``Ocb0``,
+          ``Ocb_z``, ``Onu0``, ``Onu_z``, ``rho_crit``, ``mean_density0``,
+          ``mean_cb_density0``, ``Hz``, or ``mnu`` are overridden without
+          passing a new ``pk_nl_grid``. (Note: ``h`` is a read-only property
+          derived from ``H0`` and is not an override key.)
         - ``pk_grid`` -> updates ``pk_cb_grid`` **only** when ``mnu == 0``
           (massless grids); on massive-neutrino grids (``mnu > 0``),
           ``self.pk_cb_grid`` is preserved untouched unless ``pk_cb_grid`` is
@@ -624,14 +626,37 @@ class CosmologyGrid:
                 "Ode0",
                 "Ok0",
                 "Ob_z",
+                "Om_z",
                 "Ocb0",
+                "Ocb_z",
                 "Onu0",
+                "Onu_z",
+                "rho_crit",
+                "mean_density0",
+                "mean_cb_density0",
                 "Hz",
                 "mnu",
             }
         )
         _pk_nl_cosmo = frozenset(
-            {"z", "H0", "Om0", "Ode0", "Ok0", "Ob_z", "Ocb0", "Onu0", "Hz", "mnu"}
+            {
+                "z",
+                "H0",
+                "Om0",
+                "Ode0",
+                "Ok0",
+                "Ob_z",
+                "Om_z",
+                "Ocb0",
+                "Ocb_z",
+                "Onu0",
+                "Onu_z",
+                "rho_crit",
+                "mean_density0",
+                "mean_cb_density0",
+                "Hz",
+                "mnu",
+            }
         )
         if "pk_nl_grid" not in kwargs and self.pk_nl_grid is not None:
             if eff_use_little_h == self.use_little_h:
