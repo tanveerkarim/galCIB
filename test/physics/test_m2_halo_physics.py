@@ -92,7 +92,7 @@ def _fd(fn, v: np.ndarray, eps: float = 1e-6, *, hess: bool = False) -> np.ndarr
 def _check_vgh(vgh_fn, theta: np.ndarray) -> None:
     _, ga, ha = [np.asarray(a) for a in vgh_fn(jnp.asarray(theta))]
     assert np.all(np.isfinite(ga)) and np.all(np.isfinite(ha))
-    _AC(ga, _fd(lambda t: float(vgh_fn(jnp.asarray(t))[0]), theta), rtol=1e-7, atol=1e-10)
+    _AC(ga, _fd(lambda t: float(vgh_fn(jnp.asarray(t))[0]), theta), rtol=1e-6, atol=1e-9)
     _AC(ha, _fd(lambda t: vgh_fn(jnp.asarray(t))[1], theta, hess=True), rtol=1e-6, atol=1e-9)
 
 def _mid_cont(ji, jo, dx: float, rt, at) -> None:

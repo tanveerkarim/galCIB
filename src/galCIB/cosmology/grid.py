@@ -484,18 +484,27 @@ class CosmologyGrid:
           (``False -> True``) or divides by old ``self.h`` (``True -> False``).
         - ``use_little_h`` transition (when ``pk_nl_grid`` is present and not
           explicitly overridden) -> rescales ``pk_nl_grid`` by ``new_h**3``
-          (``False -> True``) or divides by old ``self.h**3`` (``True -> False``).
+          (``False -> True``) or divides by old ``self.h**3`` (``True -> False``)
+          on a pure unit flip; drops ``pk_nl_grid`` with a ``UserWarning`` if
+          cosmology/grid shapes or concrete ``k``/``pk_grid``/``pk_cb_grid``
+          content also changed beyond unit rescaling.
+        - ``pk_nl_grid`` drop rule -> automatically dropped with a
+          ``UserWarning`` whenever ``k``, ``z``, ``pk_grid``, ``pk_cb_grid``,
+          ``H0``, ``Om0``, ``Ode0``, ``Ok0``, ``Ob_z``, ``Om_z``, ``Ocb0``,
+          ``Ocb_z``, ``Onu0``, ``Onu_z``, ``rho_crit``, ``mean_density0``,
+          ``mean_cb_density0``, ``Hz``, or ``mnu`` are overridden without
+          passing a new ``pk_nl_grid``. (Note: ``h`` is a frozen dataclass field
+          derived from ``H0`` and is not an override key.)
         - ``pk_grid`` -> updates ``pk_cb_grid`` **only** when ``mnu == 0``
           (massless grids); on massive-neutrino grids (``mnu > 0``),
           ``self.pk_cb_grid`` is preserved untouched unless ``pk_cb_grid`` is
           also explicitly passed.
         - ``Om0``, ``Ocb0``, ``Onu0``, ``mean_density0``, ``mean_cb_density0``
           are preserved verbatim unless explicitly overridden.
-        - **Not auto-recomputed:** ``hmf_grid``, ``dlnpk_dlnk``, ``chi_star``,
-          and ``pk_nl_grid`` are preserved verbatim when overriding ``pk_grid``,
-          ``pk_cb_grid``, ``k``, ``Mh``, ``chi``, ``H0``, or ``Om0`` (aside from
-          the ``use_little_h`` unit rescalings of ``chi_star`` and
-          ``pk_nl_grid`` noted above).
+        - **Not auto-recomputed:** ``hmf_grid``, ``dlnpk_dlnk``, and ``chi_star``
+          are preserved verbatim when overriding ``pk_grid``, ``pk_cb_grid``,
+          ``k``, ``Mh``, ``chi``, ``H0``, or ``Om0`` (aside from the
+          ``use_little_h`` unit rescaling of ``chi_star`` noted above).
           Recompute them explicitly (e.g., via
           :func:`~galCIB.halo.tinker08_hmf`) or pass updated arrays alongside
           the override if consistency is required.
@@ -607,9 +616,48 @@ class CosmologyGrid:
             chi_star_val = self.chi_star
 
         _pk_nl_invalidating = frozenset(
-            {"k", "z", "pk_grid", "pk_cb_grid", "H0", "Om0", "mnu"}
+            {
+                "k",
+                "z",
+                "pk_grid",
+                "pk_cb_grid",
+                "H0",
+                "Om0",
+                "Ode0",
+                "Ok0",
+                "Ob_z",
+                "Om_z",
+                "Ocb0",
+                "Ocb_z",
+                "Onu0",
+                "Onu_z",
+                "rho_crit",
+                "mean_density0",
+                "mean_cb_density0",
+                "Hz",
+                "mnu",
+            }
         )
-        _pk_nl_cosmo = frozenset({"z", "H0", "Om0", "mnu"})
+        _pk_nl_cosmo = frozenset(
+            {
+                "z",
+                "H0",
+                "Om0",
+                "Ode0",
+                "Ok0",
+                "Ob_z",
+                "Om_z",
+                "Ocb0",
+                "Ocb_z",
+                "Onu0",
+                "Onu_z",
+                "rho_crit",
+                "mean_density0",
+                "mean_cb_density0",
+                "Hz",
+                "mnu",
+            }
+        )
         if "pk_nl_grid" not in kwargs and self.pk_nl_grid is not None:
             if eff_use_little_h == self.use_little_h:
                 hit = sorted(_pk_nl_invalidating.intersection(kwargs))
@@ -632,11 +680,53 @@ class CosmologyGrid:
                     "pk_grid" in kwargs
                     and jnp.asarray(kwargs["pk_grid"]).shape != self.pk_grid.shape
                 )
+                pkcb_shape_chg = (
+                    "pk_cb_grid" in kwargs
+                    and jnp.asarray(kwargs["pk_cb_grid"]).shape != self.pk_cb_grid.shape
+                )
                 hit_cosmo = sorted(_pk_nl_cosmo.intersection(kwargs))
-                if hit_cosmo or k_shape_chg or pk_shape_chg:
+                content_chg = False
+                if not (hit_cosmo or k_shape_chg or pk_shape_chg or pkcb_shape_chg):
+                    h_np = _try_concrete_np(self.h)
+                    k_old_np = _try_concrete_np(self.k)
+                    k_new_np = _try_concrete_np(kwargs["k"])
+                    pk_old_np = _try_concrete_np(self.pk_grid)
+                    pk_new_np = _try_concrete_np(kwargs["pk_grid"])
+                    pkcb_old_np = _try_concrete_np(self.pk_cb_grid)
+                    pkcb_new_np = _try_concrete_np(kwargs["pk_cb_grid"])
+                    vals = (
+                        h_np,
+                        k_old_np,
+                        k_new_np,
+                        pk_old_np,
+                        pk_new_np,
+                        pkcb_old_np,
+                        pkcb_new_np,
+                    )
+                    if all(v is not None for v in vals):
+                        if any(not np.all(np.isfinite(v)) for v in vals):  # type: ignore[arg-type]
+                            content_chg = True
+                        else:
+                            h_val = float(h_np)  # type: ignore[arg-type]
+                            h3 = h_val * h_val * h_val
+                            if eff_use_little_h:
+                                k_exp = k_old_np / h_val  # type: ignore[operator]
+                                pk_exp = pk_old_np * h3  # type: ignore[operator]
+                                pkcb_exp = pkcb_old_np * h3  # type: ignore[operator]
+                            else:
+                                k_exp = k_old_np * h_val  # type: ignore[operator]
+                                pk_exp = pk_old_np / h3  # type: ignore[operator]
+                                pkcb_exp = pkcb_old_np / h3  # type: ignore[operator]
+                            content_chg = not (
+                                np.allclose(k_new_np, k_exp, rtol=1e-9, atol=0.0)  # type: ignore[arg-type]
+                                and np.allclose(pk_new_np, pk_exp, rtol=1e-9, atol=0.0)  # type: ignore[arg-type]
+                                and np.allclose(pkcb_new_np, pkcb_exp, rtol=1e-9, atol=0.0)  # type: ignore[arg-type]
+                            )
+                if hit_cosmo or k_shape_chg or pk_shape_chg or pkcb_shape_chg or content_chg:
                     warnings.warn(
                         "Dropping stale pk_nl_grid in CosmologyGrid.with_overrides "
-                        "because cosmology or grid shapes changed without passing pk_nl_grid.",
+                        "because cosmology, grid shapes, or concrete k/P(k) content "
+                        "changed without passing pk_nl_grid.",
                         UserWarning,
                         stacklevel=2,
                     )

@@ -311,9 +311,14 @@ def tracer_two_halo_integral(
     Raises ``ValueError`` for ``nonlinear_field`` (``matter_model="halofit"``)
     tracers, which carry ``P_mm^nl(k, z)`` directly in
     ``tracer.halo_kernel.pk_nl`` rather than a 2-halo mass integral (use
-    ``matter_model="halo_model"`` for 1h+2h halo integrals). Guards
-    non-finite inputs/intermediates with ``stop_gradient`` + double-``jnp.where``
-    so invalid slices return ``NaN`` without leaking VJP cotangents into valid
+    ``matter_model="halo_model"`` for 1h+2h halo integrals). Callers must pass
+    the same :class:`HaloStructure` instance used to construct ``tracer`` — in
+    particular for ``halo_model`` continuous matter tracers whose unresolved
+    low-mass counterterm ``i2h_counterterm`` depends on ``structure.b_h``. Only
+    ``structure.use_cb`` is validated automatically so JAX compilation stays
+    independent of dynamic ``b_h`` values. Guards non-finite
+    inputs/intermediates with ``stop_gradient`` + double-``jnp.where`` so
+    invalid slices return ``NaN`` without leaking VJP cotangents into valid
     siblings.
     """
     kernel = _validate_tracer_grid(grid, tracer)
@@ -508,10 +513,14 @@ def tracer_one_halo_auto_power(
     uc = jnp.asarray(kernel.u_cont, dtype=jnp.float64)
     bad_uc = ~jnp.isfinite(jax.lax.stop_gradient(uc))
     safe_uc = jnp.where(bad_uc, 0.0, uc)
-    out = jnp.einsum("mz,akmz,bkmz->abkz", safe_hmf_wm, safe_uc, safe_uc)
+    hmf_uc = safe_hmf_wm[None, None, :, :] * safe_uc
+    bad_huc = bad_uc | (~jnp.isfinite(jax.lax.stop_gradient(hmf_uc)))
+    safe_huc = jnp.where(bad_huc, 0.0, hmf_uc)
+    out = jnp.einsum("akmz,bkmz->abkz", safe_huc, safe_uc)
+    bad_hckz = jnp.any(bad_huc, axis=2)  # (Nch, Nk, Nz)
     bad_ckz = jnp.any(bad_uc, axis=2)  # (Nch, Nk, Nz)
     bad_out = (
-        bad_ckz[:, None, :, :]
+        bad_hckz[:, None, :, :]
         | bad_ckz[None, :, :, :]
         | bad_z[None, None, None, :]
         | (~jnp.isfinite(jax.lax.stop_gradient(out)))
