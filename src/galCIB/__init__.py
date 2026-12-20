@@ -23,7 +23,17 @@ from .physics.galaxy import (
 from .cib import get_sfr_model, get_snu_model
 from .cib import CIBModel, SFRModel, SnuModel
 from .satprofile import SatProfile
-from .powerspectra import PkBuilder
+from .powerspectra import (
+    DEFAULT_HMALPHA,
+    VALID_DECOMPOSITIONS,
+    PkBuilder,
+    PowerSpectrum3D,
+    combine_1h_2h,
+    one_halo_power_spectrum,
+    power_spectrum_3d,
+    tracer_effective_bias,
+    two_halo_power_spectrum,
+)
 from .analysis import AnalysisModel
 from .numerics import enable_x64
 from .params import ModelRegistry, ModelSpec, ParamSpec, load_config, save_config
@@ -86,6 +96,14 @@ __all__ = [
     "SnuModel",
     "SatProfile",
     "PkBuilder",
+    "DEFAULT_HMALPHA",
+    "VALID_DECOMPOSITIONS",
+    "PowerSpectrum3D",
+    "combine_1h_2h",
+    "one_halo_power_spectrum",
+    "power_spectrum_3d",
+    "tracer_effective_bias",
+    "two_halo_power_spectrum",
     "get_hod_model",
     "get_sfr_model",
     "get_snu_model",

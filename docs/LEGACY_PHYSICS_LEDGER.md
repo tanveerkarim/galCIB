@@ -165,3 +165,21 @@ All four CIB legacy discrepancies (§3.2 items #1–#4) are resolved in pure JAX
      - Unit 2's `tracer_two_halo_integral` and `tracer_one_halo_auto_power` raise `ValueError` on `kind == "nonlinear_field"` so no caller can silently consume neutral elements.
 3. **CIB color-correction default (Tanveer Option `(A)` — Claude Round 1 `F8`):**
    - `CIBTracer(..., color_correction=None)` remains opt-in (safe for non-Planck bands and unshifted legacy parity); pass `color_correction="planck"` (or explicit positive factors) to activate Planck HFI color corrections together with `color_correct_shot_noise=True`.
+
+---
+
+## 6. Pure-JAX 3D Power Spectra (`galCIB.powerspectra.pk3d` — Milestone 4, Unit 3)
+
+**Status:** Implemented on `feat/m4-jax-pk` alongside untouched legacy `src/galCIB/powerspectra/{pk,utils}.py`.
+
+1. **Transition smoothing default (`DEFAULT_HMALPHA = 0.7`):**
+   - Defaults to `hmalpha = 0.7` (Yan+2023 `arXiv:2310.10848` / HMCode transition matching Halofit) and emits a `UserWarning` whenever defaulted via `hmalpha=None`. Pass `hmalpha=1.0` explicitly for plain $P_{1h} + P_{2h}$ (DopplerCIB / legacy `PkBuilder` parity, exact to `<= 2e-15`).
+   - **Caveat (low-$k$ white-noise amplification):** Because $(1 + x^{0.7})^{1/0.7}$ scales as $x^{0.7}$ for small $x = P_{1h}/P_{2h}$ without low-$k$ 1-halo damping, `hmalpha = 0.7` boosts the linear-scale tail (`k = 1e-3 cMpc^-1, z ~ 1.04`) by **`+11.8%`** ($P_{gg}$ ELG), **`+10.2%`** ($P_{II}$ 353 GHz), **`+6.1%`** ($P_{mm}$ halo model), and **`+2.8%`** ($P_{gI}$ 353 GHz); at `z = 0.05`, $P_{mm}^{\rm hm}/P_{mm}^{\rm mead2020} = 1.175$ (`+17.5%`) vs `1.048` at `hmalpha = 1.0`.
+2. **Explicit auto vs. cross contract (`is_auto`):**
+   - Pass `tracer_b=None` (canonical, safe under `jax.jit`/`jax.vmap`) or explicit `is_auto=True` for auto-spectra. Passing the exact same Python object `(tr, tr)` with `is_auto=None` raises `ValueError`; distinct Python objects (including after `tree_map`/unflattening) with `is_auto=None` always compute the cen–cen-included cross-spectrum.
+3. **Massive-neutrino 2h pairing & Option `ii-clean`:**
+   - Locked-in §5 rules implemented verbatim (`use_cb=(T,T) -> P_cb^lin`, `(F,F) -> P_mm^lin`, `(T,F) -> sqrt(P_cb^lin) * sqrt(P_mm^lin)`; `halofit x halofit -> P_mm^nl`; `discrete x halofit -> b_eff^X * sqrt(P_cb^lin / P_mm^lin) * P_mm^nl` with `p_1h = 0`; `continuous x halofit` raises `ValueError`).
+   - **Validity caveat:** Option `ii-clean` matches linear pairing as $k \to 0$ and is intended for linear/quasi-linear scales ($k \lesssim 0.1\text{–}0.2\,\mathrm{cMpc}^{-1}$); on nonlinear scales it diverges from `halo_model` because $b_{\rm eff}^X$ omits satellite $u(k)$ attenuation and 1-halo cross-terms.
+4. **Unit 2 Round 2 follow-ups (`R2-1`–`R2-3`):**
+   - `R2-1`/`R2-2`: `CosmologyGrid.with_overrides` docstring updated, `pk_nl_grid` drop set expanded (`Ode0`, `Ok0`, `Ob_z`, `Ocb0`, `Onu0`, `Hz`), and concrete `k`/`pk_grid`/`pk_cb_grid` content/shape/non-finite checks added on `use_little_h` flips.
+   - `R2-3`: Same-`HaloStructure` requirement for continuous `halo_model` counterterms documented in `tracer_two_halo_integral`, `two_halo_power_spectrum`, and `power_spectrum_3d`.
