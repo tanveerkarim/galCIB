@@ -1,3 +1,17 @@
+from .cl import (
+    DEFAULT_LIMBER_OFFSET,
+    VALID_CIB_UNITS,
+    VALID_INTERP_MODES,
+    VALID_OOB_POLICIES,
+    AngularPowerSpectrum,
+    LimberWeights,
+    angular_power_spectrum,
+    limber_project,
+    observed_galaxy_auto_cl,
+    observed_galaxy_cib_cl,
+    precompute_limber_weights,
+    symmetric_matrix_from_triu,
+)
 from .pk import PkBuilder
 from .pk3d import (
     DEFAULT_HMALPHA,
@@ -13,15 +27,27 @@ from .pk3d import (
 )
 
 __all__ = [
+    "AngularPowerSpectrum",
     "DEFAULT_HMALPHA",
+    "DEFAULT_LIMBER_OFFSET",
+    "LimberWeights",
     "PkBuilder",
     "PowerSpectrum3D",
+    "VALID_CIB_UNITS",
     "VALID_DECOMPOSITIONS",
+    "VALID_INTERP_MODES",
+    "VALID_OOB_POLICIES",
+    "angular_power_spectrum",
     "combine_1h_2h",
     "damp_one_halo",
     "hmcode2020_kstar",
+    "limber_project",
+    "observed_galaxy_auto_cl",
+    "observed_galaxy_cib_cl",
     "one_halo_power_spectrum",
     "power_spectrum_3d",
+    "precompute_limber_weights",
+    "symmetric_matrix_from_triu",
     "tracer_effective_bias",
     "two_halo_power_spectrum",
 ]

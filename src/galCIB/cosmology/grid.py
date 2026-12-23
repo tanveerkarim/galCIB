@@ -1143,7 +1143,18 @@ class CosmologyGrid:
                 )
 
         if geom_factor is None:
-            geom_factor_a = dchi_dz_a / (chi_a * chi_a)
+            chi_raw = jax.lax.stop_gradient(chi_a)
+            dchi_raw = jax.lax.stop_gradient(dchi_dz_a)
+            bad_geom = (
+                (~jnp.isfinite(chi_raw))
+                | (chi_raw <= 0.0)
+                | (~jnp.isfinite(dchi_raw))
+            )
+            safe_chi = jnp.where(bad_geom, 1.0, chi_a)
+            safe_dchi = jnp.where(bad_geom, 0.0, dchi_dz_a)
+            g_val = (safe_dchi / safe_chi) / safe_chi
+            bad_geom = bad_geom | (~jnp.isfinite(jax.lax.stop_gradient(g_val)))
+            geom_factor_a = jnp.where(bad_geom, jnp.nan, g_val)
         else:
             geom_factor_a = jnp.asarray(geom_factor, dtype=jnp.float64)
             if geom_factor_a.shape != (nz,):
