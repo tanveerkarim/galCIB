@@ -27,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
+INPUTS_DIR = REPO / "test" / "reference" / "inputs"
 DOPPLER = REPO.parent / "DopplerCIB"
 
 # --- DopplerCIB configuration behind the saved outputs ----------------------
@@ -59,9 +60,16 @@ def load_reference_z():
 def load_reference_pk():
     """Return (z, k, pk) with pk shaped (Nk, Nz), as galCIB stores it.
 
-    Requires the external/gitignored ``data/plin_unit_Mpc_DopplerCIB.p`` pickle.
+    Requires the external/gitignored ``data/plin_unit_Mpc_DopplerCIB.p`` pickle
+    (generated from DopplerCIB commit ``5ebdf04``; not tracked in this repo).
     """
-    with open(REPO / "data" / "plin_unit_Mpc_DopplerCIB.p", "rb") as f:
+    pk_path = REPO / "data" / "plin_unit_Mpc_DopplerCIB.p"
+    if not pk_path.exists():
+        raise FileNotFoundError(
+            f"Missing external DopplerCIB P(k) pickle: {pk_path}. "
+            "Supply it from DopplerCIB (commit 5ebdf04) before running the guard."
+        )
+    with open(pk_path, "rb") as f:
         d = pickle.load(f)
     return np.asarray(d["z"]), np.asarray(d["k"]), np.asarray(d["pk"]).T
 
@@ -83,14 +91,15 @@ def load_reference_dndz():
 def load_shared_grid():
     """The grid the shared DopplerCIB<->galCIB inputs pin down.
 
-    Not a free choice: tmp/hmf.npy and tmp/bnu.npy are (100, 20) and
-    tmp/pz.npz['z'] is np.linspace(0.5, 1.5, 20), and galCIB reproduces
-    tmp/hmf.npy bit-exactly with np.logspace(7, 15, 100) on that redshift grid.
+    Not a free choice: test/reference/inputs/{hmf.npy,bnu.npy} are (100, 20)
+    and test/reference/inputs/pz.npz['z'] is np.linspace(0.5, 1.5, 20), and
+    galCIB reproduces hmf.npy bit-exactly with np.logspace(7, 15, 100) on that
+    redshift grid.
 
     Returns (z, pz, mass); pz is raw -- normalise before handing it to
     compute_Wg, which does not (see load_reference_dndz).
     """
-    d = np.load(REPO / "tmp" / "pz.npz")
+    d = np.load(INPUTS_DIR / "pz.npz")
     return np.asarray(d["z"]), np.asarray(d["pz"]), np.logspace(7, 15, 100)
 
 

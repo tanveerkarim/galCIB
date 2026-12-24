@@ -31,6 +31,7 @@ from galCIB.physics.cib.sed import load_m21_planck_sed  # noqa: E402
 REPO = H.REPO
 NU_OBS = [353, 545, 857]
 REFERENCE = REPO / "data" / "cl_galxcib_dopplercib_planck.npz"
+PK_REFERENCE = REPO / "data" / "plin_unit_Mpc_DopplerCIB.p"
 _FITS_PATH = REPO / "data" / "minimal" / "cib" / "filtered_snu_planck.fits"
 
 
@@ -44,7 +45,7 @@ def compare(verbose=True):
             f"ells {ells.shape}  hmf ratio {ref['hmf_ratio_span']}"
         )
 
-    pz = np.load(REPO / "tmp" / "pz.npz")["pz"]
+    pz = np.load(H.INPUTS_DIR / "pz.npz")["pz"]
     pz = pz / simpson(pz, x=z)
     zp, k, pk_full = H.load_reference_pk()
     pk_ref = np.array([np.interp(z, zp, pk_full[i]) for i in range(len(k))])

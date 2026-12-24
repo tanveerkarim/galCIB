@@ -27,8 +27,11 @@ sys.path.insert(0, str(REF_DIR))
 import run_galxcib as R  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
-    not R.REFERENCE.exists(),
-    reason=f"{R.REFERENCE.name} not generated; run gen_galxcib_reference.py",
+    not R.REFERENCE.exists() or not R.PK_REFERENCE.exists(),
+    reason=(
+        f"missing {R.REFERENCE.name} or {R.PK_REFERENCE.name}; "
+        "see test/reference/gen_galxcib_reference.py"
+    ),
 )
 
 

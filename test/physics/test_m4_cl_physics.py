@@ -212,17 +212,18 @@ def test_legacy_analysis_model_exact_parity(camb_grid_massless, m21_sed_hfi, leg
         c_mI_j = _limber_jit(g, p_mI_leg, mu_lin, cib, apply_color_correction=False, **kw)
         c_II_j = _ang_jit(g, cib, structure=st, hmalpha=1.0, one_halo_damping=False, **kw)
 
+        cgg_jax = np.asarray(c_gg_j.cl_clust) + 2.0 * np.asarray(c_gm_j.cl_tot[0, 0]) + np.asarray(c_mm_j.cl_tot)
+        cgI_raw_jax = np.asarray(c_gI_j.cl_clust) + np.asarray(c_mI_j.cl_tot[0])
+        cc_vec = np.asarray(cib.color_correction)[:, None]
         for cc_sn, cc_tag in ((True, "T"), (False, "F")):
             cgg_leg, cgI_leg, cII_leg = lv[f"m4_cl_{off_tag}_{cc_tag}_cgg"], lv[f"m4_cl_{off_tag}_{cc_tag}_cgI"], lv[f"m4_cl_{off_tag}_{cc_tag}_cII"]
-            npt.assert_allclose(cgg_leg, lv[f"m4_cl_{off_tag}_0_cgg"], rtol=1e-15, atol=0.0)
-            cc_vec = np.asarray(cib.color_correction)[:, None]
-            cgI_raw = lv[f"m4_cl_{off_tag}_0_cgI"] / cc_vec
-            npt.assert_allclose((cgI_raw + sn_gI[:, None]) * cc_vec if cc_sn else cgI_raw * cc_vec + sn_gI[:, None], cgI_leg, rtol=1e-12, atol=0.0)
+            npt.assert_allclose(cgg_jax, cgg_leg, rtol=1e-12, atol=0.0)
+            npt.assert_allclose((cgI_raw_jax + sn_gI[:, None]) * cc_vec if cc_sn else cgI_raw_jax * cc_vec + sn_gI[:, None], cgI_leg, rtol=1e-12, atol=0.0)
             cII_obs = _ang_jit(g, cib, structure=st, hmalpha=1.0, one_halo_damping=False, shot_noise=sn_II_mat, color_correct_shot_noise=cc_sn, **kw)
             npt.assert_allclose(np.asarray(cII_obs.cl_tot)[iu, ju], cII_leg, rtol=1e-12, atol=0.0)
 
         npt.assert_allclose(np.asarray(c_gg_j.cl_clust), lv[f"m4_cl_{off_tag}_0_cgg"] - 2.0 * np.asarray(c_gm_j.cl_tot[0, 0]) - np.asarray(c_mm_j.cl_tot), rtol=1e-12, atol=0.0)
-        npt.assert_allclose(np.asarray(c_gI_j.cl_clust) * np.asarray(cib.color_correction)[:, None], lv[f"m4_cl_{off_tag}_0_cgI"] - np.asarray(c_mI_j.cl_tot[0]) * np.asarray(cib.color_correction)[:, None], rtol=1e-12, atol=0.0)
+        npt.assert_allclose(np.asarray(c_gI_j.cl_clust) * cc_vec, lv[f"m4_cl_{off_tag}_0_cgI"] - np.asarray(c_mI_j.cl_tot[0]) * cc_vec, rtol=1e-12, atol=0.0)
         npt.assert_allclose(np.asarray(c_II_j.cl_clust)[iu, ju], lv[f"m4_cl_{off_tag}_0_cII"], rtol=1e-12, atol=0.0)
 
 
