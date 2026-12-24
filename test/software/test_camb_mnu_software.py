@@ -16,9 +16,8 @@ import pytest
 import galCIB
 from galCIB import cosmology as cosmo_pkg, halo as halo_pkg
 from galCIB.cosmology import COSMOLOGY_PRESETS, Cosmology, CosmologyGrid, cosmology as cosmo_mod
-from galCIB.halo import HaloStructure, compute_halo_structure, diemer_kravtsov_concentration, dln_tophat_window_dlnx, lagrangian_radius, r_delta, sigma_R, sigma_R_and_dln_sigma_dlnM, structure as structure_mod, tinker08_hmf, tinker08_multiplicity
+from galCIB.halo import HaloStructure, compute_halo_structure, diemer_kravtsov_concentration, dln_tophat_window_dlnx, evaluate_profile, lagrangian_radius, r_delta, sigma_R, sigma_R_and_dln_sigma_dlnM, structure as structure_mod, tinker08_hmf, tinker08_multiplicity
 from galCIB.numerics import enable_x64
-from galCIB.satprofile import SatProfile
 
 _ac, _eq, _F64 = np.testing.assert_allclose, np.testing.assert_array_equal, jnp.float64
 _TINY_ZS, _TINY_KS = np.array([0.5, 1.0, 1.5], dtype=np.float64), np.geomspace(1e-2, 1.0, 8, dtype=np.float64)
@@ -423,12 +422,11 @@ def test_compute_halo_structure_bh_override_and_jax(_mnu_synth: CosmologyGrid) -
 
 
 # 4. Legacy SatProfile <-> CAMB Cosmology 2D dlnpk_dlnk interop
-def test_satprofile_camb_2d_dlnpk_interop(camb_cosmo_mnu: Cosmology) -> None:
-    c, nk, nm, nz, filt_before = camb_cosmo_mnu, camb_cosmo_mnu.k.size, camb_cosmo_mnu.Mh.size, camb_cosmo_mnu.z.size, list(warnings.filters)
+def test_halo_structure_and_profile_camb_2d_dlnpk_interop(camb_cosmo_mnu: Cosmology) -> None:
+    c, g, nk, nm, nz, filt_before = camb_cosmo_mnu, camb_cosmo_mnu.to_jax_grid(), camb_cosmo_mnu.k.size, camb_cosmo_mnu.Mh.size, camb_cosmo_mnu.z.size, list(warnings.filters)
     assert c.dlnpk_dlnk.ndim == 2
-    sp = SatProfile(c, profile_type="nfw")
-    assert list(warnings.filters) == filt_before and sp.u.shape == (nk, nm, nz) and sp.c.shape == sp.rs.shape == sp.bnu.shape == (nm, nz)
-    assert all(np.all(np.isfinite(a)) for a in (sp.u, sp.c, sp.rs, sp.bnu)) and np.all(sp.c > 0.0) and np.all(sp.rs > 0.0)
-    with pytest.warns(UserWarning, match="f_exp"):
-        spm = SatProfile(c, theta=[0.3, 0.5, 1.0], profile_type="mixed")
-    assert list(warnings.filters) == filt_before and spm.u.shape == (nk, nm, nz) and np.all(np.isfinite(spm.u))
+    st = compute_halo_structure(g)
+    u_nfw = evaluate_profile("nfw", g, st)
+    u_mix = evaluate_profile("mixed", g, st, {"f_exp": 0.3, "tau_exp": 5.0, "lambda_NFW": 1.0})
+    assert list(warnings.filters) == filt_before and u_nfw.shape == u_mix.shape == (nk, nm, nz) and st.c.shape == st.r_s.shape == st.b_h.shape == (nm, nz)
+    assert all(np.all(np.isfinite(np.asarray(a))) for a in (u_nfw, u_mix, st.c, st.r_s, st.b_h)) and bool(jnp.all(st.c > 0.0)) and bool(jnp.all(st.r_s > 0.0))

@@ -12,7 +12,6 @@ Taylor), theta_y23 limits (incl. 1e-50 Hz), gamma-L0 degeneracy & z>=5 break;
 import math
 from pathlib import Path
 import re
-from types import SimpleNamespace
 
 from astropy.io import fits
 import jax
@@ -23,7 +22,6 @@ from scipy.integrate import simpson
 from scipy.interpolate import CubicSpline
 from scipy.special import lambertw
 
-from galCIB.cib.snumodel import SnuModel
 from galCIB.numerics.config import enable_x64
 from galCIB.physics.cib.sed import (
     BandpassSet, Y23_SED_SPEC, bandpass_doppler_alpha_y23, doppler_alpha_y23,
@@ -95,11 +93,10 @@ def _load_raw_planck_filters() -> dict[float, tuple[np.ndarray, np.ndarray]]:
 
 # 1. M21 TabulatedSED bit-exact parity, derivatives, endpoints, positivity, and OOB
 def test_m21_tabulated_sed_legacy_parity_endpoints_positivity_and_oob(
-    camb_cosmo_mnu, camb_grid_mnu, m21_planck_sed_all
+    camb_grid_mnu, m21_planck_sed_all, legacy_parity_vectors
 ):
-    """M21 matches legacy (<1e-14), exact [0.012, 10.22] endpoints, dense >0, and OOB NaN."""
-    legacy = SnuModel("M21", camb_cosmo_mnu, survey=None, nu_prime=list(_HFI_FREQS), m21_fdata=str(_FITS_PATH))
-    np.testing.assert_allclose(np.asarray(_sed_m21_jit(camb_grid_mnu, m21_planck_sed_all)), legacy(None), rtol=1e-14, atol=0.0)
+    """M21 matches pinned legacy (<1e-14), exact [0.012, 10.22] endpoints, dense >0, and OOB NaN."""
+    np.testing.assert_allclose(np.asarray(_sed_m21_jit(camb_grid_mnu, m21_planck_sed_all)), legacy_parity_vectors["m3_sed_m21"], rtol=1e-14, atol=0.0)
 
     with fits.open(_FITS_PATH) as hdul:
         snu_raw = np.asarray(hdul[0].data[:-1, :], dtype=np.float64)
@@ -128,14 +125,11 @@ def test_m21_tabulated_sed_exact_derivative_vs_scipy(m21_planck_sed_all):
 
 # 2. Y23 legacy parity, 100 GHz fix, Simpson oracle, n_quad=512, Y23/M21 flatness & sub-1-Hz bounds
 def test_y23_sed_legacy_parity_100ghz_fix_and_m21_flatness(
-    camb_cosmo_mnu, camb_grid_mnu, planck_bandpasses_all, m21_planck_sed_all
+    camb_grid_mnu, planck_bandpasses_all, m21_planck_sed_all, legacy_parity_vectors
 ):
-    """Y23 matches legacy (<1e-4) at 143–857 GHz, fixes 100 GHz clipping, and is flat vs M21."""
-    survey_stub = SimpleNamespace(nu_obs=list(_HFI_FREQS), filters=_load_raw_planck_filters())
+    """Y23 matches pinned legacy (<1e-4) at 143–857 GHz, fixes 100 GHz clipping, and is flat vs M21."""
     p = Y23_SED_SPEC.defaults()
-    theta_leg = (10.0 ** p["log10L0"], p["beta_dust"], p["T0"], p["alpha_dust"], p["gamma_dust"])
-
-    s_leg = SnuModel("Y23", camb_cosmo_mnu, survey_stub)(theta_leg)
+    s_leg = legacy_parity_vectors["m3_sed_y23"]
     s_jax = np.asarray(_sed_y23_jit(camb_grid_mnu, planck_bandpasses_all, p))
 
     # 143–857 GHz agree to <1e-4; 100 GHz confirms legacy's -32.9% lower-wing clipping

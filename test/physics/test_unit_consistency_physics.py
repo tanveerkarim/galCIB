@@ -25,14 +25,12 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
-from galCIB.cib.utils import _compute_BAR_grid as legacy_compute_BAR_grid
 from galCIB.cosmology import Cosmology
 from galCIB.cosmology.grid import CosmologyGrid
 from galCIB.halo import (MIXED_PROFILE_SPEC, compute_halo_structure, lagrangian_radius, mixed_profile, nfw_profile, peak_height_nu, r_delta, sigma_R, sigma_R_and_dln_sigma_dlnM, tinker08_hmf)
 from galCIB.numerics import enable_x64
 from galCIB.numerics.quadrature import simpson_integrate, simpson_weights
 from galCIB.physics.galaxy import HOD_REGISTRY, comoving_volume_per_z_deg2, evaluate_hod, galaxy_summary, normalize_occupation_to_dndz
-from galCIB.survey.window import compute_Wmu as legacy_compute_Wmu
 
 enable_x64()
 _C_KM_S, _RHO_C100 = 299792.458, 2.775366272458e11
@@ -306,9 +304,9 @@ def test_ez_radiation_mnu_and_w0wa_high_mnu_oracles() -> None:
 
 
 # 7. Canonical W_mu & Limber C_mumu h-invariance vs. legacy h^4 bias
-def test_canonical_w_mu_limber_c_mumu_and_legacy_h4_bias(cosmo_pairs) -> None:
-    """Canonical W_mu scales as 1/h and C_mumu is h-invariant; legacy fails by h^2 / h^4."""
-    ells = np.array([50.0, 200.0, 500.0, 1000.0])
+def test_canonical_w_mu_limber_c_mumu_and_legacy_h4_bias(cosmo_pairs, legacy_parity_vectors) -> None:
+    """Canonical W_mu scales as 1/h and C_mumu is h-invariant; pinned legacy fails by h^2 / h^4."""
+    ells, lv = np.array([50.0, 200.0, 500.0, 1000.0]), legacy_parity_vectors
     for label, gp, gh in cosmo_pairs:
         h, zs = float(gp.h), np.asarray(gp.z)
         pz_raw = np.exp(-0.5 * ((zs - 1.0) / 0.35) ** 2)
@@ -320,20 +318,21 @@ def test_canonical_w_mu_limber_c_mumu_and_legacy_h4_bias(cosmo_pairs) -> None:
         clp, clh = _limber_c_mumu(gp, wp, ells), _limber_c_mumu(gh, wh, ells)
         assert np.all(np.asarray(clp) > 0.0)
         npt.assert_allclose(clh, clp, rtol=1e-13, atol=0.0, err_msg=label)
-        wlp, wlh = legacy_compute_Wmu(zs, np.asarray(pz), np.asarray(alpha), _legacy_ns(gp)), legacy_compute_Wmu(zs, np.asarray(pz), np.asarray(alpha), _legacy_ns(gh))
+        wlp, wlh = lv[f"uc_wmu_{label}_p"], lv[f"uc_wmu_{label}_h"]
         nz = wlp != 0.0
         npt.assert_allclose(wlh[nz] / wlp[nz], h, rtol=1e-13, err_msg=label)
         npt.assert_allclose(_limber_c_mumu(gh, jnp.asarray(wlh), ells) / _limber_c_mumu(gp, jnp.asarray(wlp), ells), h**4, rtol=1e-13, err_msg=label)
 
 
 # 8. Canonical BAR h-invariance vs. legacy h^1.1 bias
-def test_canonical_bar_h_invariance_and_legacy_h1p1_bias(cosmo_pairs) -> None:
-    """Canonical BAR is h-invariant; legacy _compute_BAR_grid scales as h^1.1 (~0.651)."""
+def test_canonical_bar_h_invariance_and_legacy_h1p1_bias(cosmo_pairs, legacy_parity_vectors) -> None:
+    """Canonical BAR is h-invariant; pinned legacy _compute_BAR_grid scales as h^1.1 (~0.651)."""
     _bar = lambda g: 46.1 * (g.Mh_msun[:, None] / 1e12) ** 1.1 * (1.0 + 1.11 * g.z[None]) * g.Ez[None] * g.baryon_fraction(use_cb=True)[None]  # noqa: E731
+    lv = legacy_parity_vectors
     for label, gp, gh in cosmo_pairs:
         bp, bh = np.asarray(_bar(gp)), np.asarray(_bar(gh))
         npt.assert_allclose(bh, bp, rtol=1e-12, atol=0.0, err_msg=label)
-        blp, blh = np.squeeze(legacy_compute_BAR_grid(_legacy_ns(gp)), axis=0), np.squeeze(legacy_compute_BAR_grid(_legacy_ns(gh)), axis=0)
+        blp, blh = lv[f"uc_bar_{label}_p"], lv[f"uc_bar_{label}_h"]
         ratio = blh / blp
         npt.assert_allclose(ratio, float(gp.h) ** 1.1, rtol=1e-13, err_msg=label)
         assert 0.64 < float(np.mean(ratio)) < 0.66

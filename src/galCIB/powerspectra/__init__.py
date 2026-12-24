@@ -12,7 +12,6 @@ from .cl import (
     precompute_limber_weights,
     symmetric_matrix_from_triu,
 )
-from .pk import PkBuilder
 from .pk3d import (
     DEFAULT_HMALPHA,
     VALID_DECOMPOSITIONS,
@@ -31,7 +30,6 @@ __all__ = [
     "DEFAULT_HMALPHA",
     "DEFAULT_LIMBER_OFFSET",
     "LimberWeights",
-    "PkBuilder",
     "PowerSpectrum3D",
     "VALID_CIB_UNITS",
     "VALID_DECOMPOSITIONS",

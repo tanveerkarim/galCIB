@@ -57,8 +57,12 @@ def load_reference_z():
 
 
 def load_reference_pk():
-    """Return (z, k, pk) with pk shaped (Nk, Nz), as galCIB stores it."""
-    d = pickle.load(open(REPO / "data" / "plin_unit_Mpc_DopplerCIB.p", "rb"))
+    """Return (z, k, pk) with pk shaped (Nk, Nz), as galCIB stores it.
+
+    Requires the external/gitignored ``data/plin_unit_Mpc_DopplerCIB.p`` pickle.
+    """
+    with open(REPO / "data" / "plin_unit_Mpc_DopplerCIB.p", "rb") as f:
+        d = pickle.load(f)
     return np.asarray(d["z"]), np.asarray(d["k"]), np.asarray(d["pk"]).T
 
 
@@ -71,7 +75,8 @@ def load_reference_dndz():
     exactly the structure of data/gal/dndz_extended.p (1000 realisations x 30
     z-bins). Use the mean over realisations.
     """
-    d = pickle.load(open(REPO / "data" / "gal" / "dndz_extended.p", "rb"))
+    with open(REPO / "data" / "minimal" / "gal" / "dndz_extended.p", "rb") as f:
+        d = pickle.load(f)
     return np.asarray(d["zrange"]), np.asarray(d["dndz"]).mean(axis=0)
 
 

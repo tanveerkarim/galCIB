@@ -1,6 +1,4 @@
 from .cosmology import Cosmology, CosmologyGrid
-from .survey import Survey
-from .galaxy import HODModel, get_hod_model, register_hod_model  # legacy registration
 from .physics.galaxy import (
     HOD_REGISTRY,
     GalaxySummary,
@@ -20,9 +18,6 @@ from .physics.galaxy import (
     resolve_dndz_per_deg2,
     satellite_fraction,
 )
-from .cib import get_sfr_model, get_snu_model
-from .cib import CIBModel, SFRModel, SnuModel
-from .satprofile import SatProfile
 from .powerspectra import (
     DEFAULT_HMALPHA,
     DEFAULT_LIMBER_OFFSET,
@@ -32,7 +27,6 @@ from .powerspectra import (
     VALID_OOB_POLICIES,
     AngularPowerSpectrum,
     LimberWeights,
-    PkBuilder,
     PowerSpectrum3D,
     angular_power_spectrum,
     combine_1h_2h,
@@ -48,7 +42,6 @@ from .powerspectra import (
     tracer_effective_bias,
     two_halo_power_spectrum,
 )
-from .analysis import AnalysisModel
 from .model import HaloModel
 from .inference import (
     DEFAULT_RCOND,
@@ -114,8 +107,6 @@ from .tracers import (
 __all__ = [
     "Cosmology",
     "CosmologyGrid",
-    "Survey",
-    "HODModel",
     "HODObject",
     "HODOccupation",
     "HOD_REGISTRY",
@@ -133,11 +124,6 @@ __all__ = [
     "galaxy_summary",
     "normalize_occupation_to_dndz",
     "rescale_hod_to_dndz",
-    "CIBModel",
-    "SFRModel",
-    "SnuModel",
-    "SatProfile",
-    "PkBuilder",
     "DEFAULT_HMALPHA",
     "DEFAULT_LIMBER_OFFSET",
     "VALID_CIB_UNITS",
@@ -160,11 +146,6 @@ __all__ = [
     "symmetric_matrix_from_triu",
     "tracer_effective_bias",
     "two_halo_power_spectrum",
-    "get_hod_model",
-    "get_sfr_model",
-    "get_snu_model",
-    "register_hod_model",
-    "AnalysisModel",
     "HaloModel",
     "DEFAULT_RCOND",
     "DEFAULT_SYM_RTOL",

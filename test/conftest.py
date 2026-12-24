@@ -160,3 +160,11 @@ def m21_planck_sed_all() -> TabulatedSED:
     return load_m21_planck_sed(
         _REPO_ROOT / "data" / "minimal" / "cib" / "filtered_snu_planck.fits"
     )
+
+
+@pytest.fixture(scope="session")
+def legacy_parity_vectors() -> dict[str, np.ndarray]:
+    """Pinned legacy NumPy baseline outputs captured prior to Option A removal."""
+    path = _REPO_ROOT / "test" / "reference" / "legacy_parity_vectors.npz"
+    with np.load(path) as data:
+        return {k: np.asarray(data[k]) for k in data.files}

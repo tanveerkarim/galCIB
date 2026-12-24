@@ -3,7 +3,6 @@ import ast
 import warnings
 from dataclasses import FrozenInstanceError, replace as dc_replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 import jax
 import jax.numpy as jnp
@@ -11,11 +10,9 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 import galCIB
-import galCIB.galaxy as legacy_galaxy_mod
 import galCIB.physics as physics_mod
 import galCIB.physics.galaxy as galaxy_mod
 from galCIB.cosmology import CosmologyGrid
-from galCIB.galaxy import HODModel, get_hod_model, register_hod_model
 from galCIB.halo import HaloStructure, compute_halo_structure
 from galCIB.numerics import enable_x64
 from galCIB.params import ModelRegistry, ModelSpec, ParamSpec, load_config, save_config
@@ -85,16 +82,13 @@ def env() -> tuple[CosmologyGrid, HaloStructure, CosmologyGrid, HaloStructure, j
     return g, compute_halo_structure(g), gh, compute_halo_structure(gh), _DN(g, 2.0e-4)
 
 # 1. Public exports, legacy interface & AST package hygiene
-def test_exports_legacy_interface_and_physics_hygiene() -> None:
+def test_exports_and_physics_hygiene() -> None:
     assert "galaxy" in physics_mod.__all__ and physics_mod.galaxy is galaxy_mod
     exp = {"HODComponentFn", "HODOccupation", "HODObject", "DESI_ELG_HOD_SPEC", "GHOD_HOD_SPEC", "ZHENG05_HOD_SPEC", "DESI_ELG_HOD", "GHOD_HOD", "ZHENG05_HOD", "HOD_REGISTRY", "evolving_log_mass_jax", "ncen_ghod", "ncen_mhmq", "nsat_elg", "ncen_zheng05", "nsat_zheng05", "evaluate_hod", "SR_PER_DEG2", "GalaxySummary", "comoving_volume_per_z_deg2", "resolve_dndz_per_deg2", "nbar_from_dndz_per_deg2", "dndz_per_deg2_from_nbar", "galaxy_dndz_per_deg2", "galaxy_number_density", "effective_galaxy_bias", "satellite_fraction", "mean_halo_mass", "galaxy_summary", "normalize_occupation_to_dndz", "rescale_hod_to_dndz"}
     top = ("HOD_REGISTRY", "HODObject", "HODOccupation", "evaluate_hod", "GalaxySummary", "comoving_volume_per_z_deg2", "resolve_dndz_per_deg2", "nbar_from_dndz_per_deg2", "dndz_per_deg2_from_nbar", "galaxy_dndz_per_deg2", "galaxy_number_density", "effective_galaxy_bias", "satellite_fraction", "mean_halo_mass", "galaxy_summary", "normalize_occupation_to_dndz", "rescale_hod_to_dndz")
     assert set(galaxy_mod.__all__) == exp and all(hasattr(galaxy_mod, s) for s in exp) and galaxy_mod.HODComponentFn is HODComponentFn and SR_PER_DEG2 == pytest.approx((np.pi / 180.0) ** 2, rel=1e-15)
-    assert legacy_galaxy_mod.__all__ == ["HODModel", "get_hod_model", "register_hod_model"] and all(hasattr(legacy_galaxy_mod, s) for s in legacy_galaxy_mod.__all__)
-    assert all(s in galCIB.__all__ and getattr(galCIB, s) is getattr(galaxy_mod, s) for s in top) and all(s in galCIB.__all__ and getattr(galCIB, s) is getattr(legacy_galaxy_mod, s) for s in legacy_galaxy_mod.__all__)
-    dm = SimpleNamespace(z=np.array([0.5, 1.0]), Mh=np.array([1e11, 1e12, 1e13]), log10Mh=np.array([11.0, 12.0, 13.0]))
-    elg_l, z05_l = get_hod_model("DESI-ELG", dm), get_hod_model("Zheng05", dm)
-    assert isinstance(elg_l, HODModel) and isinstance(z05_l, HODModel) and callable(register_hod_model) and elg_l.ncen((5.0, 11.6, 0.3, 0.05)).shape == (3,) and _fin(elg_l.ncen((5.0, 11.6, 0.3, 0.05)))
+    assert all(s in galCIB.__all__ and getattr(galCIB, s) is getattr(galaxy_mod, s) for s in top)
+    assert not hasattr(galCIB, "galaxy") and all(s not in galCIB.__all__ for s in ("HODModel", "get_hod_model", "register_hod_model"))
     pdir = Path(physics_mod.__file__).resolve().parent
     files = sorted(pdir.rglob("*.py"))
     assert {pdir / "__init__.py", pdir / "galaxy" / "__init__.py", pdir / "galaxy" / "models.py", pdir / "galaxy" / "observables.py"}.issubset(files)

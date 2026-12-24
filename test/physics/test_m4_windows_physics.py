@@ -13,7 +13,6 @@ order AD vs FD & Hessian boundaries; (12) reverse-mode VJP sibling isolation.
 
 from fractions import Fraction
 from pathlib import Path
-from types import SimpleNamespace
 import warnings
 
 from astropy.cosmology import Planck18
@@ -31,8 +30,6 @@ from galCIB.physics.cib.emissivity import combine_cib_emissivity
 from galCIB.physics.cib.observables import mean_cib_intensity, mean_emissivity
 from galCIB.physics.cib.sed import sed_y23
 from galCIB.physics.cib.sfr import evaluate_sfr
-from galCIB.survey.survey import Survey
-from galCIB.survey.window import compute_Wcib, compute_Wg, compute_Wmu
 from galCIB.tracers.windows import (
     GalaxySurvey, cib_geometric_window, cib_window, cmb_lensing_window, galaxy_window,
     galaxy_windows, mag_alpha_from_s, mag_s_from_alpha, magnification_window, normalize_pz,
@@ -298,7 +295,7 @@ def test_wmu_and_wkappa_non_conflated_om0_vs_ocb0(camb_grid_mnu):
 
 
 # 8. Strict little-h invariance, Limber integrals & legacy h^2 bias
-def test_planck18_little_h_invariance_and_limber_integrals(camb_grid_mnu, camb_grid_mnu_h, planck_bandpasses_512):
+def test_planck18_little_h_invariance_and_limber_integrals(camb_grid_mnu, camb_grid_mnu_h, planck_bandpasses_512, legacy_parity_vectors):
     """Exact little-h scaling (h * W_h / W_p == 1), h-invariant Limber C_ell & legacy h^2 bias."""
     gp, gh = camb_grid_mnu, camb_grid_mnu_h
     h, zn = float(gp.h), np.asarray(gp.z)
@@ -328,21 +325,20 @@ def test_planck18_little_h_invariance_and_limber_integrals(camb_grid_mnu, camb_g
         ("Cl_gI", _cl(gp, wgp, wip[1], 1.7 * pcp), _cl(gh, wgh, wih[1], 1.7 * pch)),
     ):
         npt.assert_allclose(vh / vp, 1.0, rtol=1e-12, atol=0.0, err_msg=nm)
-    leg_h = compute_Wmu(zn, np.asarray(_norm_pz_jit(gh, nz)), az, SimpleNamespace(chi=np.asarray(gh.chi), H0=float(gh.H0), c=float(gh.c_km_s), Om0=float(gh.Om0)))
+    leg_h = legacy_parity_vectors["m4_win_leg_wmu_h"]
     npt.assert_allclose(leg_h[:-1] / wmh[:-1], h * h, rtol=1e-12, atol=0.0)
 
 
 # 9. Legacy parity, end2end .txt, GalaxySurvey.from_table & Mode-2 partial slice
-def test_legacy_parity_and_survey_constructors():
-    """Legacy compute_Wg/Wmu (<1e-14), end2end .txt (<1e-7), from_table & Mode-2 partial slice."""
+def test_legacy_parity_and_survey_constructors(legacy_parity_vectors):
+    """Pinned legacy compute_Wg/Wmu (<1e-14), end2end .txt (<1e-7), from_table & Mode-2 partial slice."""
     zs, pz = _load_e2e_dndz()
     cosmo = Cosmology(zs, np.logspace(-3, 1, 50), np.logspace(7, 15, 20), preset="planck18_massless", use_little_h=False, hmf_grid=np.ones((20, zs.size)))
-    g, sv_l = cosmo.to_jax_grid(), Survey(z=zs, pz=pz, mag_alpha=2.225, name="e2e")
-    sv_l.compute_windows(cosmo)
+    g = cosmo.to_jax_grid()
     wgj, wmj = np.asarray(_wg_jit(g, pz, normalize=False)), np.asarray(_wmu_jit(g, pz, mag_alpha=2.225, normalize=False))
-    npt.assert_allclose(wgj, compute_Wg(pz, cosmo=cosmo), rtol=1e-14, atol=1e-14)
-    npt.assert_allclose(wmj, compute_Wmu(zs, pz, sv_l.mag_alpha, cosmo), rtol=1e-14, atol=1e-14)
-    npt.assert_allclose(np.asarray(cib_geometric_window(g)), compute_Wcib(zs), rtol=1e-15, atol=0.0)
+    npt.assert_allclose(wgj, legacy_parity_vectors["m4_win_wg"], rtol=1e-14, atol=1e-14)
+    npt.assert_allclose(wmj, legacy_parity_vectors["m4_win_wmu"], rtol=1e-14, atol=1e-14)
+    npt.assert_allclose(np.asarray(cib_geometric_window(g)), legacy_parity_vectors["m4_win_wcib"], rtol=1e-15, atol=0.0)
     npt.assert_allclose(wgj, np.loadtxt(_E2E_DIR / "Wg.txt"), rtol=1e-7, atol=0.0)
     npt.assert_allclose(wmj, np.loadtxt(_E2E_DIR / "Wmu.txt"), rtol=1e-7, atol=0.0)
     gt = _make_eds_grid(41, z_min=float(zs[0]), z_max=float(zs[-1]))
