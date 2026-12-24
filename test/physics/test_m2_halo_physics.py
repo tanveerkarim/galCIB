@@ -20,8 +20,9 @@ from scipy.integrate import quad as _squad
 
 from galCIB.cosmology.grid import CosmologyGrid
 from galCIB.halo import (
-    compute_halo_structure, diemer_kravtsov_concentration, evaluate_profile, lagrangian_radius,
-    peak_height_nu, r_delta, sigma_R, tinker10_bias, tophat_window, u_exp, u_mixed, u_nfw,
+    compute_halo_structure, diemer_kravtsov_concentration, evaluate_profile, halo_radius,
+    lagrangian_radius, peak_height_nu, r_delta, sigma_R, tinker10_bias, tophat_window,
+    u_exp, u_mixed, u_nfw,
 )
 from galCIB.halo.profiles import _nfw_mass_norm
 from galCIB.numerics import enable_x64
@@ -39,7 +40,7 @@ _eval_j = jax.jit(evaluate_profile, static_argnames=("name",))
 _umix_j = jax.jit(lambda k, c, rs, f, t, lam, tc="fixed_rvir", ec="rocher1d": u_mixed(k, c, rs, f_exp=f, tau_exp=t, lambda_NFW=lam, truncation_convention=tc, exp_convention=ec), static_argnames=("tc", "ec"))
 _unfw_vg = jax.jit(lambda k, c, rs, lam, tc="fixed_rvir": jax.value_and_grad(lambda kk, cc, rr, ll: u_nfw(kk, cc, rr, ll, truncation_convention=tc), argnums=(0, 1, 2, 3))(k, c, rs, lam), static_argnames=("tc",))
 _uexp_vg = jax.jit(lambda k, rs, t, ec="rocher1d": jax.value_and_grad(lambda kk, rr, tt: u_exp(kk, rr, tt, exp_convention=ec), argnums=(0, 1, 2))(k, rs, t), static_argnames=("ec",))
-_hs_j = jax.jit(compute_halo_structure, static_argnames=("delta_h", "delta_wrt", "use_mean_concentration", "halo_convention", "use_cb"))
+_hs_j = jax.jit(compute_halo_structure, static_argnames=("mass_def", "delta_h", "delta_wrt", "use_mean_concentration", "halo_convention", "use_cb"))
 _sig_j, _nu_j = jax.jit(sigma_R, static_argnames=("use_cb",)), jax.jit(peak_height_nu, static_argnames=("delta_c", "use_cb"))
 _dk_j = jax.jit(diemer_kravtsov_concentration, static_argnames=("delta_h", "use_mean", "nu_def", "use_cb"))
 _tk_j = jax.jit(tinker10_bias, static_argnames=("delta_h", "delta_wrt", "delta_c"))
@@ -145,11 +146,8 @@ def test_tinker10_bias_literature_oracle_and_extremes(camb_grid_mnu, camb_grid_m
             A, a, C = 1.0 + 0.24 * y * e4, 0.44 * y - 0.88, 0.019 + 0.107 * y + 0.19 * e4
             bj = np.asarray(_tk_j(jnp.asarray(nu), delta_h=dh, delta_wrt=wrt, Om_z=grid.Ocb_z if wrt == "crit" else None))
             _AC(bj, 1.0 - A * (nu**a) / (nu**a + 1.686**a) + 0.183 * nu**1.5 + C * nu**2.4, rtol=1e-13, atol=1e-14)
-            if dh == 200.0:
-                _AC(np.asarray(_hs_j(grid, delta_h=dh, delta_wrt=wrt).b_h), bj, rtol=1e-14, atol=1e-15)
-            else:
-                with pytest.raises(ValueError, match="delta_h=200.0"):
-                    compute_halo_structure(grid, delta_h=dh, delta_wrt=wrt, halo_convention="canonical")
+            _AC(np.asarray(_hs_j(grid, delta_h=dh, delta_wrt=wrt).b_h), bj, rtol=1e-14, atol=1e-15)
+            if dh != 200.0:
                 with pytest.warns(UserWarning, match="legacy_dopplercib"):
                     _AC(np.asarray(compute_halo_structure(grid, delta_h=dh, delta_wrt=wrt, halo_convention="legacy_dopplercib").b_h), bj, rtol=1e-14, atol=1e-15)
     a50 = 1.0 + 0.24 * math.log10(50.0) * math.exp(-((4.0 / math.log10(50.0)) ** 4))
@@ -166,8 +164,9 @@ def test_dk15_concentration_oracle_and_legacy_r_delta_parity(camb_cosmo_mnu, cam
     """DK15 Table 3 median/mean formula oracle + legacy nu_def='r_delta' parity."""
     g = camb_grid_mnu
     cm, cmean = np.asarray(_dk_j(g, use_mean=False)), np.asarray(_dk_j(g, use_mean=True))
-    stm, stmean = _hs_j(g, use_mean_concentration=False), _hs_j(g, use_mean_concentration=True)
+    stm, stmean = _hs_j(g, delta_h=200.0, delta_wrt="crit", use_mean_concentration=False), _hs_j(g, delta_h=200.0, delta_wrt="crit", use_mean_concentration=True)
     _AC(np.asarray(stm.c), cm, rtol=1e-14), _AC(np.asarray(stmean.c), cmean, rtol=1e-14)
+    assert np.all(np.asarray(_hs_j(g).c) > cm)
     kr, dlnpk, ka, nuv = 0.69 * 2.0 * math.pi / np.asarray(lagrangian_radius(g)), np.asarray(g.dlnpk_dlnk), np.asarray(g.k), np.asarray(stm.nu)
     nk = np.column_stack([np.interp(kr, ka, dlnpk[:, j]) for j in range(dlnpk.shape[1])])
     for (p0, p1, e0, e1, al, bt), cj in (((6.58, 1.37, 6.82, 1.42, 1.12, 1.69), cm), ((7.14, 1.60, 4.10, 0.75, 1.40, 0.67), cmean)):
@@ -188,11 +187,12 @@ def test_comoving_radius_astropy_and_direct_nfw_ft_oracle(camb_grid_mnu):
     ra_p = np.cbrt(3.0 * mh[:, None] / (4.0 * math.pi * 200.0 * Planck18.critical_density(z).to_value(u.Msun / u.Mpc**3)[None, :]))
     npt.assert_array_equal(np.asarray(r_delta(g, 200.0)), rc)
     _AC(rc, opz * rp, rtol=1e-15, atol=0.0), _AC(rp, ra_p, rtol=2e-5, atol=0.0), _AC(rc, opz * ra_p, rtol=2e-5, atol=0.0)
-    stc = _hs_j(g, delta_h=200.0)
+    stc, st200m = _hs_j(g, delta_h=200.0, delta_wrt="crit"), _hs_j(g, mass_def="200m")
+    _AC(np.asarray(st200m.r_delta), np.asarray(halo_radius(g, "200m", comoving_radius=True)), rtol=1e-15)
     with pytest.warns(UserWarning, match="legacy_dopplercib"):
         stl = compute_halo_structure(g, delta_h=200.0, halo_convention="legacy_dopplercib")
     _AC(stc.r_delta, rc, rtol=1e-15), _AC(stl.r_delta, rp, rtol=1e-15), _AC(stc.r_s, opz * (rp / np.asarray(stc.c)), rtol=1e-14)
-    _AC(stc.nu, stl.nu, rtol=1e-15), _AC(stc.b_h, stl.b_h, rtol=1e-15)
+    _AC(stc.nu, stl.nu, rtol=1e-15), _AC(st200m.b_h, stl.b_h, rtol=1e-15)
     assert np.all(np.asarray(stc.r_s) > np.asarray(stl.r_s))
     for iz in (2, 7, 13, 19):
         zi = float(z[iz])

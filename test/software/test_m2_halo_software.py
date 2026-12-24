@@ -20,9 +20,7 @@ import galCIB.halo.structure as structure_mod
 from galCIB.cosmology import CosmologyGrid
 from galCIB.halo import (
     EXP_PROFILE_SPEC, HALO_PROFILE_REGISTRY, MIXED_PROFILE_SPEC, NFW_PROFILE_SPEC,
-    HaloStructure, ProfileFn, compute_halo_structure, diemer_kravtsov_concentration,
-    evaluate_profile, exp_profile, lagrangian_radius, mixed_profile, nfw_profile,
-    peak_height_nu, r_delta, sigma_R, tinker10_bias, tophat_window, u_exp, u_mixed, u_nfw,
+    HaloStructure, ProfileFn, compute_halo_structure, convert_nfw_concentration, diemer_kravtsov_concentration, evaluate_profile, exp_profile, halo_radius, lagrangian_radius, mixed_profile, nfw_profile, peak_height_nu, r_delta, sigma_R, tinker10_bias, tophat_window, u_exp, u_mixed, u_nfw,
 )
 from galCIB.params import ModelRegistry, ModelSpec, ParamSpec, load_config, save_config
 
@@ -82,9 +80,9 @@ def synth_struct(synthetic_grid: CosmologyGrid) -> HaloStructure:
 
 # 1. Public exports & AST package hygiene
 def test_exports_and_halo_package_hygiene() -> None:
-    exp = {"HaloStructure", "compute_halo_structure", "tophat_window", "dln_tophat_window_dlnx", "lagrangian_radius", "r_delta", "sigma_R", "sigma_R_and_dln_sigma_dlnM", "peak_height_nu", "diemer_kravtsov_concentration", "tinker08_multiplicity", "tinker08_hmf", "tinker10_bias", "u_nfw", "u_exp", "u_mixed", "nfw_profile", "exp_profile", "mixed_profile", "NFW_PROFILE_SPEC", "EXP_PROFILE_SPEC", "MIXED_PROFILE_SPEC", "ProfileFn", "HALO_PROFILE_REGISTRY", "evaluate_profile"}
+    exp = {"HaloStructure", "compute_halo_structure", "MassDefinition", "MassDefConversion", "parse_mass_def", "bryan_norman_delta_vir", "nfw_enclosed_mass_factor", "convert_nfw_concentration", "halo_radius", "convert_nfw_mass_def", "tophat_window", "dln_tophat_window_dlnx", "lagrangian_radius", "r_delta", "sigma_R", "sigma_R_and_dln_sigma_dlnM", "peak_height_nu", "diemer_kravtsov_concentration", "tinker08_multiplicity", "tinker08_hmf", "tinker10_bias", "u_nfw", "u_exp", "u_mixed", "nfw_profile", "exp_profile", "mixed_profile", "NFW_PROFILE_SPEC", "EXP_PROFILE_SPEC", "MIXED_PROFILE_SPEC", "ProfileFn", "HALO_PROFILE_REGISTRY", "evaluate_profile"}
     assert set(halo_mod.__all__) == exp and all(hasattr(halo_mod, s) for s in exp) and halo_mod.ProfileFn is ProfileFn
-    for sym in ("HaloStructure", "compute_halo_structure", "HALO_PROFILE_REGISTRY", "evaluate_profile"):
+    for sym in ("HaloStructure", "compute_halo_structure", "MassDefinition", "MassDefConversion", "parse_mass_def", "bryan_norman_delta_vir", "nfw_enclosed_mass_factor", "convert_nfw_concentration", "halo_radius", "convert_nfw_mass_def", "HALO_PROFILE_REGISTRY", "evaluate_profile"):
         assert sym in galCIB.__all__ and getattr(galCIB, sym) is getattr(halo_mod, sym)
     py_files = sorted(Path(halo_mod.__file__).resolve().parent.glob("*.py"))
     assert len(py_files) >= 3
@@ -108,9 +106,11 @@ def test_halo_structure_immutability_coercion_and_conventions(synthetic_grid: Co
     sc = HaloStructure(s.r_delta, s.c, s.r_s, s.nu, s.b_h, delta_h=200, delta_wrt="crit", use_mean_concentration=1, halo_convention="canonical")
     assert isinstance(sc.delta_h, float) and sc.delta_h == 200.0 and sc.use_mean_concentration is True
     sd, s_can, s_cc = _no_warn(lambda: (_CHS(g), _CHS(g, halo_convention="canonical"), HaloStructure.from_cosmology_grid(g, halo_convention="canonical")))
-    assert sd.halo_convention == s_can.halo_convention == s_cc.halo_convention == "canonical"
-    _leaves(sd, s_can), _ac(s_can.r_delta, r_delta(g, delta_h=200.0, comoving_radius=True), rtol=1e-14)
-    _ac(s_can.c, _DK(g, nu_def="lagrangian"), rtol=1e-14), _ac(s_can.r_s, s_can.r_delta / s_can.c, rtol=1e-14)
+    assert sd.halo_convention == s_can.halo_convention == s_cc.halo_convention == "canonical" and s_can.mass_def == "200m"
+    _leaves(sd, s_can), _ac(s_can.r_delta, halo_radius(g, "200m", comoving_radius=True), rtol=1e-14)
+    _ac(s_can.c, convert_nfw_concentration(_DK(g, nu_def="lagrangian"), g.Ocb_z[None, :]), rtol=1e-14), _ac(s_can.r_s, s_can.r_delta / s_can.c, rtol=1e-14)
+    s_200c = _no_warn(lambda: _CHS(g, mass_def="200c"))
+    _ac(s_200c.r_delta, r_delta(g, delta_h=200.0, comoving_radius=True), rtol=1e-14), _ac(s_200c.c, _DK(g, nu_def="lagrangian"), rtol=1e-14)
     s_leg = _call_conv(lambda: _CHS(g, halo_convention="legacy_dopplercib"), "legacy_dopplercib")
     s_cl = _call_conv(lambda: HaloStructure.from_cosmology_grid(g, halo_convention="legacy_dopplercib"), "legacy_dopplercib")
     assert s_leg.halo_convention == s_cl.halo_convention == "legacy_dopplercib"
@@ -134,9 +134,10 @@ def test_halo_structure_pytree_and_static_aux_retrace(synthetic_grid: CosmologyG
         s = _call_conv(lambda dh=dh, dw=dw, um=um, c=conv: _CHS(g, delta_h=dh, delta_wrt=dw, use_mean_concentration=um, halo_convention=c), conv)
         leaves, td = jax.tree_util.tree_flatten(s)
         ch, aux = s.tree_flatten()
-        assert len(leaves) == len(ch) == 5 and aux == (dh, dw, um, conv, True)
+        md_exp = f"{int(dh)}{'m' if dw == 'mean' else 'c'}"
+        assert len(leaves) == len(ch) == 5 and aux == (dh, dw, um, conv, True, md_exp)
         rs, sc = jax.tree_util.tree_unflatten(td, leaves), jax.tree_util.tree_map(lambda x: 2.0 * x, s)
-        assert isinstance(rs, HaloStructure) and (*_meta(rs), rs.use_cb) == (dh, dw, um, conv, True)
+        assert isinstance(rs, HaloStructure) and (*_meta(rs), rs.use_cb, rs.mass_def) == (dh, dw, um, conv, True, md_exp)
         assert isinstance(sc, HaloStructure) and _meta(sc) == (dh, dw, um, conv)
         _leaves(rs, s), _ac(sc.r_s, 2.0 * s.r_s, rtol=1e-14), _ac(sc.b_h, 2.0 * s.b_h, rtol=1e-14)
     tc = 0
@@ -220,18 +221,15 @@ def test_halo_structure_validation_and_canonical_guard(synthetic_grid: Cosmology
         (lambda: _DK(g, r200=r_phys, nu=nu), "at most one of 'nu' and 'r200'"), (lambda: _DK(g, r200=r_phys, nu_def="r_delta", nu=nu), "at most one of 'nu' and 'r200'"),
     ]))
     for dh in (180.0, 200.5, 500.0, 1000.0):
-        _no_warn(lambda dh=dh: _raises(ValueError, [(lambda: _CHS(g, delta_h=dh), r"200\.0.*like-for-like"), (lambda: _CHS(g, delta_h=dh, halo_convention="canonical"), r"200\.0.*like-for-like"), (lambda: HaloStructure.from_cosmology_grid(g, delta_h=dh), r"200\.0.*like-for-like")]))
+        sc_ok, sc_cc = _no_warn(lambda dh=dh: (_CHS(g, delta_h=dh), HaloStructure.from_cosmology_grid(g, delta_h=dh, halo_convention="canonical")))
+        assert sc_ok.delta_h == pytest.approx(dh) and sc_cc.delta_h == pytest.approx(dh) and sc_ok.mass_def == sc_cc.mass_def
+        _ac(sc_ok.r_delta, halo_radius(g, sc_ok.mass_def, comoving_radius=True), rtol=1e-14)
         sl = _call_conv(lambda dh=dh: _CHS(g, delta_h=dh, halo_convention="legacy_dopplercib"), "legacy_dopplercib")
         sc = _call_conv(lambda dh=dh: HaloStructure.from_cosmology_grid(g, delta_h=dh, halo_convention="legacy_dopplercib"), "legacy_dopplercib")
         assert sl.delta_h == pytest.approx(dh) and sc.delta_h == pytest.approx(dh) and sl.halo_convention == "legacy_dopplercib"
         _ac(sl.r_delta, r_delta(g, delta_h=dh, comoving_radius=False), rtol=1e-14)
     monkeypatch.setattr(structure_mod, "r_delta", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("r_delta ran early")))
-    _no_warn(lambda: _raises(ValueError, [
-        (lambda: _CHS(g, delta_wrt="invalid", halo_convention="legacy_dopplercib"), "delta_wrt must be one of"),
-        (lambda: _CHS(g, halo_convention="invalid"), "halo_convention must be one of"),
-        (lambda: _CHS(g, delta_h=float("nan"), halo_convention="legacy_dopplercib"), "delta_h must be finite and strictly positive"),
-        (lambda: _CHS(g, delta_h=500.0), r"200\.0.*like-for-like"),
-    ]))
+    _no_warn(lambda: _raises(ValueError, [(lambda: _CHS(g, delta_wrt="invalid", halo_convention="legacy_dopplercib"), "delta_wrt must be one of"), (lambda: _CHS(g, halo_convention="invalid"), "halo_convention must be one of"), (lambda: _CHS(g, delta_h=float("nan"), halo_convention="legacy_dopplercib"), "delta_h must be finite and strictly positive"), (lambda: _CHS(g, mass_def="200m", delta_h=500.0), "not both")]))
 
 # 6. Profile key/convention validation, omitted fixed keys under jit/grad & purity
 def test_profile_key_convention_validation_and_purity(synthetic_grid: CosmologyGrid, synth_struct: HaloStructure) -> None:
