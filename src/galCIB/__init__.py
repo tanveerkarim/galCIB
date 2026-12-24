@@ -50,6 +50,25 @@ from .powerspectra import (
 )
 from .analysis import AnalysisModel
 from .model import HaloModel
+from .inference import (
+    DEFAULT_RCOND,
+    DEFAULT_SYM_RTOL,
+    VALID_JAC_MODES,
+    VALID_PRECONDITIONERS,
+    CholeskyCovariance,
+    FisherDiagnostics,
+    FisherResult,
+    apply_bandpower_window,
+    bandpower_slices,
+    fisher_diagnostics,
+    fisher_from_model,
+    fisher_matrix,
+    gaussian_loglike,
+    prepare_covariance,
+    probe_scales_vector,
+    project_bandpowers,
+    whiten,
+)
 from .numerics import enable_x64
 from .params import ModelRegistry, ModelSpec, ParamSpec, load_config, save_config
 from .halo import (
@@ -139,6 +158,23 @@ __all__ = [
     "register_hod_model",
     "AnalysisModel",
     "HaloModel",
+    "DEFAULT_RCOND",
+    "DEFAULT_SYM_RTOL",
+    "VALID_JAC_MODES",
+    "VALID_PRECONDITIONERS",
+    "CholeskyCovariance",
+    "FisherDiagnostics",
+    "FisherResult",
+    "apply_bandpower_window",
+    "bandpower_slices",
+    "fisher_diagnostics",
+    "fisher_from_model",
+    "fisher_matrix",
+    "gaussian_loglike",
+    "prepare_covariance",
+    "probe_scales_vector",
+    "project_bandpowers",
+    "whiten",
     "enable_x64",
     "ParamSpec",
     "ModelSpec",
