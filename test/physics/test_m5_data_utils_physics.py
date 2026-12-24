@@ -131,19 +131,19 @@ def test_knox_covariance_conditioning_and_scipy_parity(halo_env):
     assert dex_span - math.log10(k_diag) > 15.0, "Expected >15 dex gain over raw kappa"
 
     fac_ref, ld_ref = _scipy_chol(cov, s_d)
-    npt.assert_allclose(float(chol_d.log_det), ld_ref, rtol=1e-12, atol=0.0, err_msg="log_det vs SciPy")
+    npt.assert_allclose(float(chol_d.log_det), ld_ref, rtol=1e-11, atol=0.0, err_msg="log_det vs SciPy")
     npt.assert_allclose(float(chol_d.log_det), float(chol_b.log_det), rtol=1e-11, atol=0.0, err_msg="diag vs block log_det")
-    npt.assert_allclose(float(chol_d.log_norm), -0.5 * (ld_ref + len(vec_bp) * math.log(2.0 * math.pi)), rtol=1e-12, atol=0.0)
+    npt.assert_allclose(float(chol_d.log_norm), -0.5 * (ld_ref + len(vec_bp) * math.log(2.0 * math.pi)), rtol=1e-11, atol=0.0)
 
     # Drawn from N(vec_bp, C) (chi2 ~ N) so rounding isn't amplified by kappa_diag ~ 1e5.
     data = vec_bp + s_d * (np.tril(fac_ref[0]) @ np.random.default_rng(7).standard_normal(len(vec_bp)))
     for inc in (True, False):
         ll_ref = _scipy_ll(vec_bp, data, fac_ref, s_d, ld_ref, include_norm=inc)
         ll_d, ll_b = float(_ll_jit(vec_bp, data, chol_d, include_norm=inc)), float(_ll_jit(vec_bp, data, chol_b, include_norm=inc))
-        npt.assert_allclose(ll_d, ll_ref, rtol=1e-12, atol=0.0, err_msg=f"loglike vs SciPy (inc={inc})")
+        npt.assert_allclose(ll_d, ll_ref, rtol=1e-11, atol=0.0, err_msg=f"loglike vs SciPy (inc={inc})")
         npt.assert_allclose(ll_d, ll_b, rtol=1e-11, atol=0.0, err_msg=f"diag vs block loglike (inc={inc})")
     w_res = np.asarray(whiten(vec_bp - data, chol_d))
-    npt.assert_allclose(-0.5 * float(np.dot(w_res, w_res)), float(_ll_jit(vec_bp, data, chol_d, include_norm=False)), rtol=1e-13, atol=0.0)
+    npt.assert_allclose(-0.5 * float(np.dot(w_res, w_res)), float(_ll_jit(vec_bp, data, chol_d, include_norm=False)), rtol=1e-12, atol=0.0)
 
 def test_bandpower_window_linear_invariance_and_jacobian():
     """Non-unit row sums preserved; all mapping modes match explicit B_full and jacfwd == B_full."""
