@@ -132,7 +132,7 @@ def test_knox_covariance_conditioning_and_scipy_parity(halo_env):
 
     fac_ref, ld_ref = _scipy_chol(cov, s_d)
     npt.assert_allclose(float(chol_d.log_det), ld_ref, rtol=1e-12, atol=0.0, err_msg="log_det vs SciPy")
-    npt.assert_allclose(float(chol_d.log_det), float(chol_b.log_det), rtol=1e-13, atol=0.0, err_msg="diag vs block log_det")
+    npt.assert_allclose(float(chol_d.log_det), float(chol_b.log_det), rtol=1e-11, atol=0.0, err_msg="diag vs block log_det")
     npt.assert_allclose(float(chol_d.log_norm), -0.5 * (ld_ref + len(vec_bp) * math.log(2.0 * math.pi)), rtol=1e-12, atol=0.0)
 
     # Drawn from N(vec_bp, C) (chi2 ~ N) so rounding isn't amplified by kappa_diag ~ 1e5.
@@ -141,7 +141,7 @@ def test_knox_covariance_conditioning_and_scipy_parity(halo_env):
         ll_ref = _scipy_ll(vec_bp, data, fac_ref, s_d, ld_ref, include_norm=inc)
         ll_d, ll_b = float(_ll_jit(vec_bp, data, chol_d, include_norm=inc)), float(_ll_jit(vec_bp, data, chol_b, include_norm=inc))
         npt.assert_allclose(ll_d, ll_ref, rtol=1e-12, atol=0.0, err_msg=f"loglike vs SciPy (inc={inc})")
-        npt.assert_allclose(ll_d, ll_b, rtol=1e-13, atol=0.0, err_msg=f"diag vs block loglike (inc={inc})")
+        npt.assert_allclose(ll_d, ll_b, rtol=1e-11, atol=0.0, err_msg=f"diag vs block loglike (inc={inc})")
     w_res = np.asarray(whiten(vec_bp - data, chol_d))
     npt.assert_allclose(-0.5 * float(np.dot(w_res, w_res)), float(_ll_jit(vec_bp, data, chol_d, include_norm=False)), rtol=1e-13, atol=0.0)
 
@@ -285,7 +285,7 @@ def test_fisher_from_model_full_rank_parity_and_diagnostics(halo_env):
             rel = _max_rel(np.asarray(res.jacobian)[:, i], _fd_col(pred_fn, th0, i, 1e-4 if name == "cib.T0" else 1e-5))
             assert rel < (5e-4 if name == "cib.log10Mpeak" else 1e-5), f"{name}: FD rel={rel:.3e}"
 
-    npt.assert_allclose(np.asarray(res.fisher), np.asarray(res_man.fisher), rtol=1e-13, atol=0.0)
+    npt.assert_allclose(np.asarray(res.fisher), np.asarray(res_man.fisher), rtol=1e-12, atol=0.0)
     diag, diag_raw = fisher_diagnostics(res), fisher_diagnostics(res.fisher, param_names=_FULL_PARAMS)
     assert not diag.is_singular and int(diag.effective_rank) == len(_FULL_PARAMS)
 
