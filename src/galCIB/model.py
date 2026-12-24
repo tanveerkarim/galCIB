@@ -12,7 +12,8 @@ Defaults match the locked canonical contract in ``docs/LEGACY_PHYSICS_LEDGER.md`
 - ``use_little_h=False`` (``cMpc``, ``cMpc^-1``, ``Msun``) via :class:`CosmologyGrid`
 - Massive neutrinos active (``use_cb=True`` for halo collapse; total matter for
   lensing/magnification)
-- ``halo_convention="canonical"`` (DK15 Lagrangian ``nu(R_L)`` + comoving ``R_200c``)
+- ``halo_convention="canonical"`` (DK15 Lagrangian ``nu(R_L)`` + harmonized
+  comoving ``mass_def="200m"`` via exact HK03 NFW conversion)
 - ``matter_model="halofit"`` (CAMB HMCode2020 ``P_mm^nl``; Option ``ii-clean``)
 - ``hmalpha=0.7`` with Mead+2021 Sec. 4.3 low-``k`` 1-halo damping
   (``one_halo_damping=True``)
@@ -38,6 +39,7 @@ from jax.typing import ArrayLike
 import numpy as np
 
 from .cosmology.grid import CosmologyGrid
+from .halo.mass_defs import MassDefinition, parse_mass_def
 from .halo.profiles import HALO_PROFILE_REGISTRY, ProfileFn, evaluate_profile, nfw_profile
 from .halo.structure import HaloStructure, compute_halo_structure
 from .numerics.config import enable_x64
@@ -436,6 +438,7 @@ class HaloModel:
         # Halo / 3D / Limber options
         matter_model: str = "halofit",
         halo_convention: str = "canonical",
+        mass_def: str | MassDefinition = "200m",
         use_cb: bool = True,
         hmalpha: float = DEFAULT_HMALPHA,
         one_halo_damping: bool | ArrayLike = True,
@@ -492,6 +495,18 @@ class HaloModel:
 
         self.matter_model: str = matter_model
         self.halo_convention: str = halo_convention
+        self.mass_def: str = parse_mass_def(mass_def).name
+        if self.mass_def != "200m":
+            warnings.warn(
+                f"HaloModel constructed with mass_def={self.mass_def!r}, while "
+                "CosmologyGrid.hmf_grid does not record its overdensity definition "
+                "and defaults to '200m'. Ensure grid.hmf_grid was recomputed on "
+                f"{self.mass_def!r} (e.g., via Cosmology(hmf_delta_h=..., "
+                "hmf_delta_wrt=...) or tinker08_hmf) for like-for-like 1h/2h/"
+                "number-density integrals.",
+                UserWarning,
+                stacklevel=2,
+            )
         self.hmalpha_default: float = float(hmalpha)
         self.limber_offset: float = float(limber_offset)
         self.interp_mode: str = interp_mode
@@ -532,6 +547,7 @@ class HaloModel:
         if structure is None:
             self.structure: HaloStructure = compute_halo_structure(
                 self.grid,
+                mass_def=self.mass_def,
                 halo_convention=self.halo_convention,
                 use_cb=self.use_cb,
             )
@@ -554,6 +570,11 @@ class HaloModel:
                 raise ValueError(
                     f"structure.halo_convention={structure.halo_convention!r} does not "
                     f"match halo_convention={self.halo_convention!r}."
+                )
+            if structure.mass_def != self.mass_def:
+                raise ValueError(
+                    f"structure.mass_def={structure.mass_def!r} does not match "
+                    f"mass_def={self.mass_def!r}."
                 )
             self.structure = structure
 
@@ -1365,6 +1386,7 @@ class HaloModel:
             cib_units=self.cib_units,
             matter_model=self.matter_model,
             halo_convention=self.halo_convention,
+            mass_def=self.mass_def,
             use_cb=self.use_cb,
             hmalpha=self.hmalpha_default,
             one_halo_damping=self._raw_one_halo_damping,
@@ -1442,6 +1464,7 @@ class HaloModel:
             cib_units=self.cib_units,
             matter_model=self.matter_model,
             halo_convention=self.halo_convention,
+            mass_def=self.mass_def,
             use_cb=self.use_cb,
             hmalpha=self.hmalpha_default,
             one_halo_damping=self._raw_one_halo_damping,
@@ -2245,6 +2268,7 @@ class HaloModel:
                 "cib_units": self.cib_units,
                 "matter_model": self.matter_model,
                 "halo_convention": self.halo_convention,
+                "mass_def": self.mass_def,
                 "use_cb": bool(self.use_cb),
                 "hmalpha": float(self.hmalpha_default),
                 "one_halo_damping": _make_serializable_option(self._one_halo_damping_cfg),
@@ -2410,6 +2434,7 @@ class HaloModel:
             cib_units=opts.get("cib_units", "Jy/sr"),
             matter_model=opts.get("matter_model", "halofit"),
             halo_convention=opts.get("halo_convention", "canonical"),
+            mass_def=opts.get("mass_def", "200m"),
             use_cb=bool(opts.get("use_cb", True)),
             hmalpha=float(opts.get("hmalpha", DEFAULT_HMALPHA)),
             one_halo_damping=ohd_arg,

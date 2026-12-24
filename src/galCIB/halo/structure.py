@@ -59,8 +59,17 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
+import numpy as np
 
 from ..cosmology.grid import CosmologyGrid
+from .mass_defs import (
+    MassDefinition,
+    _format_mass_def,
+    _mass_def_delta_crit,
+    convert_nfw_concentration,
+    halo_radius,
+    parse_mass_def,
+)
 
 # 13-term Taylor coefficients for the spherical top-hat window function:
 #   W(x) = 3 * (sin x - x cos x) / x^3 = sum_{n=0}^inf (-1)^n * 3*(2n+2)/(2n+3)! * x^(2n)
@@ -197,6 +206,10 @@ _VALID_HALO_CONVENTIONS = ("canonical", "legacy_dopplercib")
 
 def _validate_positive_finite(name: str, value: float) -> float:
     """Validate that a static scalar parameter is finite and strictly positive."""
+    if isinstance(value, bool):
+        raise TypeError(
+            f"{name} must be finite and strictly positive, got bool {value!r}."
+        )
     val = float(value)
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(
@@ -934,7 +947,7 @@ def diemer_kravtsov_concentration(
 def tinker10_bias(
     nu: ArrayLike,
     *,
-    delta_h: float = 200.0,
+    delta_h: float | ArrayLike = 200.0,
     delta_wrt: str = "mean",
     Om_z: ArrayLike | None = None,
     delta_c: float = 1.686,
@@ -949,8 +962,9 @@ def tinker10_bias(
     Args:
         nu: Peak height array of shape ``(NMh, Nz)`` (or arbitrary shape)
             [dimensionless], strictly positive.
-        delta_h: Halo overdensity (default ``200.0``). Must be finite and
-            strictly positive.
+        delta_h: Halo overdensity (default ``200.0``). Accepts a positive
+            finite scalar or an array broadcastable with ``nu`` / ``Om_z``
+            (e.g., redshift-dependent ``Delta_{vir,c}(z)`` of shape ``(Nz,)``).
         delta_wrt: Overdensity reference, ``"mean"`` (default, ``200m``) or
             ``"crit"`` (converts via ``delta = delta_h / Om_z``).
         Om_z: Background matter density parameter ``Omega(z)`` of shape ``(Nz,)``
@@ -959,30 +973,71 @@ def tinker10_bias(
             strictly positive.
 
     Returns:
-        Halo bias ``b(nu)`` of the same shape as ``nu`` [dimensionless].
+        Halo bias ``b(nu)`` with the broadcast shape of ``(nu, delta_h, Om_z)``
+        [dimensionless]. Invalid ``delta <= 0`` or non-finite entries return
+        ``NaN``.
 
     Raises:
+        TypeError: If ``delta_h`` has boolean type/dtype.
         ValueError: If ``delta_wrt`` is invalid, ``delta_h`` or ``delta_c`` is
             non-finite or ``<= 0``, or ``Om_z`` is missing when
             ``delta_wrt == "crit"``.
     """
-    dh = _validate_positive_finite("delta_h", delta_h)
     dc = _validate_positive_finite("delta_c", delta_c)
+    if isinstance(delta_h, (bool, int, float)):
+        dh_arr = jnp.asarray(
+            _validate_positive_finite("delta_h", delta_h), dtype=jnp.float64
+        )
+    else:
+        raw_untyped = jnp.asarray(delta_h)
+        if jnp.issubdtype(raw_untyped.dtype, jnp.bool_):
+            raise TypeError(
+                f"delta_h must be numeric, got boolean dtype {raw_untyped.dtype}."
+            )
+        raw_dh = raw_untyped.astype(jnp.float64)
+        if raw_dh.ndim == 0:
+            try:
+                dh_val = float(raw_dh)
+            except (
+                jax.errors.TracerArrayConversionError,
+                jax.errors.ConcretizationTypeError,
+            ):
+                dh_arr = raw_dh
+            else:
+                dh_arr = jnp.asarray(
+                    _validate_positive_finite("delta_h", dh_val),
+                    dtype=jnp.float64,
+                )
+        else:
+            try:
+                raw_np = np.asarray(jax.device_get(raw_dh), dtype=np.float64)
+                if not bool(np.all(np.isfinite(raw_np) & (raw_np > 0.0))):
+                    raise ValueError(
+                        "delta_h entries must be finite and strictly positive."
+                    )
+            except (
+                jax.errors.TracerArrayConversionError,
+                jax.errors.ConcretizationTypeError,
+            ):
+                pass
+            dh_arr = raw_dh
 
     if delta_wrt == "mean":
-        delta = jnp.asarray(dh, dtype=jnp.float64)
+        delta = dh_arr
     elif delta_wrt == "crit":
         if Om_z is None:
             raise ValueError("Om_z must be provided when delta_wrt='crit'.")
         om = jnp.asarray(Om_z, dtype=jnp.float64)
-        delta = dh / om
+        delta = dh_arr / om
     else:
         raise ValueError(
             f"delta_wrt must be one of {_VALID_DELTA_WRT}, got {delta_wrt!r}."
         )
 
     nu_arr = jnp.asarray(nu, dtype=jnp.float64)
-    y = jnp.log10(delta)
+    delta_ok = (delta > 0.0) & jnp.isfinite(delta)
+    delta_safe = jnp.where(delta_ok, delta, 200.0)
+    y = jnp.log10(delta_safe)
     # Guard y == 0 (delta == 1) so 4/y never produces NaN gradients w.r.t. Om_z.
     y_nonzero = y != 0.0
     y_safe = jnp.where(y_nonzero, y, 1.0)
@@ -1009,7 +1064,7 @@ def tinker10_bias(
     # Exact boundary behavior: nu == 0 -> 1 - A * 1_{a < 0} - (A/2) * 1_{a == 0};
     # nu == +inf -> +inf; nu < 0 or NaN -> NaN.
     b_zero = jnp.where(a > 0.0, 1.0, jnp.where(a < 0.0, 1.0 - A, 1.0 - 0.5 * A))
-    return jnp.where(
+    b_out = jnp.where(
         nu_pos_finite,
         b_valid,
         jnp.where(
@@ -1018,6 +1073,7 @@ def tinker10_bias(
             jnp.where(jnp.isposinf(nu_arr), jnp.inf, jnp.nan),
         ),
     )
+    return jnp.where(delta_ok, b_out, jnp.nan)
 
 
 @jax.tree_util.register_pytree_node_class
@@ -1025,19 +1081,19 @@ def tinker10_bias(
 class HaloStructure:
     """Immutable JAX pytree caching cosmology-only halo structure quantities.
 
-    .. note::
-        ``r_delta`` is always computed relative to ``rho_crit(z)`` (``R_{Delta,c}``),
-        whereas ``delta_wrt`` (default ``"mean"``, i.e. ``200m``) governs
-        Tinker+2010 halo bias ``b_h`` (matching ``grid.hmf_grid`` ``200m``
-        convention; see ``docs/LEGACY_PHYSICS_LEDGER.md`` for the ``200m`` vs.
-        ``200c`` mass-definition harmonization note).
+    Under ``halo_convention="canonical"``, ``r_delta``, ``c``, ``r_s = r_delta / c``,
+    and ``b_h`` are all harmonized on the same spherical-overdensity definition
+    :attr:`mass_def` (default ``"200m"``, matching Tinker+2008 HMF and
+    Tinker+2010 bias). Under ``halo_convention="legacy_dopplercib"``, ``r_delta``
+    and DK15 ``c_200c`` remain on proper ``R_{Delta,c,phys}`` for legacy
+    :class:`SatProfile` / ``DopplerCIB`` parity.
 
     Attributes:
-        r_delta: Critical-overdensity radius ``R_{Delta,c}(M_h, z)``, shape
-            ``(NMh, Nz)`` in comoving (``halo_convention="canonical"``) or
-            physical (``halo_convention="legacy_dopplercib"``) ``Mpc`` (or
-            ``Mpc / h``).
-        c: Halo concentration ``c(M_h, z)``, shape ``(NMh, Nz)`` [dimensionless].
+        r_delta: Overdensity radius ``R_{mass_def}(M_h, z)``, shape ``(NMh, Nz)``
+            in comoving (``halo_convention="canonical"``) or physical
+            (``halo_convention="legacy_dopplercib"``) ``Mpc`` (or ``Mpc / h``).
+        c: Halo concentration ``c_{mass_def}(M_h, z)``, shape ``(NMh, Nz)``
+            [dimensionless].
         r_s: Characteristic NFW scale radius ``r_s = r_delta / c``, shape
             ``(NMh, Nz)`` [same length convention as ``r_delta``].
         nu: Comoving Lagrangian peak height ``nu(M_h, z) = delta_c / sigma(R_L, z)``,
@@ -1048,14 +1104,18 @@ class HaloStructure:
             ``grid.pk_cb_grid``) when ``use_cb=True`` (default, Castorina+2014 /
             Costanzi+2013), or with respect to total matter (``b_mm``, paired
             with ``grid.pk_grid``) when ``use_cb=False``.
-        delta_h: Overdensity threshold (static metadata, default ``200.0``).
-        delta_wrt: Bias overdensity reference ``"mean"`` or ``"crit"`` (static).
+        delta_h: Overdensity threshold (static metadata, default ``200.0``;
+            ``None`` for ``mass_def="vir"``).
+        delta_wrt: Bias overdensity reference ``"mean"`` or ``"crit"`` (static;
+            ``"crit"`` for ``mass_def="vir"``).
         use_mean_concentration: DK15 mean vs. median flag (static).
         halo_convention: ``"canonical"`` (default) or ``"legacy_dopplercib"``
             (static).
         use_cb: Whether ``nu``, ``c``, and ``b_h`` were evaluated with respect
             to CDM+baryons (``True``, default: ``b_cb`` paired with ``P_cb``)
             or total matter (``False``: ``b_mm`` paired with ``P_mm``) (static).
+        mass_def: Canonical mass-definition string (e.g., ``"200m"``, ``"200c"``,
+            ``"500c"``, ``"vir"``; static aux).
     """
 
     r_delta: Array
@@ -1063,25 +1123,69 @@ class HaloStructure:
     r_s: Array
     nu: Array
     b_h: Array
-    delta_h: float = 200.0
-    delta_wrt: str = "mean"
+    delta_h: float | None = None
+    delta_wrt: str | None = None
     use_mean_concentration: bool = False
     halo_convention: str = "canonical"
     use_cb: bool = True
+    mass_def: str | None = None
 
     def __post_init__(self) -> None:
-        dh = _validate_positive_finite("delta_h", self.delta_h)
-        if self.delta_wrt not in _VALID_DELTA_WRT:
-            raise ValueError(
-                f"delta_wrt must be one of {_VALID_DELTA_WRT}, "
-                f"got {self.delta_wrt!r}."
-            )
         if self.halo_convention not in _VALID_HALO_CONVENTIONS:
             raise ValueError(
                 f"halo_convention must be one of {_VALID_HALO_CONVENTIONS}, "
                 f"got {self.halo_convention!r}."
             )
+        if self.mass_def is None:
+            dh = (
+                200.0
+                if self.delta_h is None
+                else _validate_positive_finite("delta_h", self.delta_h)
+            )
+            dw = "mean" if self.delta_wrt is None else self.delta_wrt
+            if dw not in _VALID_DELTA_WRT:
+                raise ValueError(
+                    f"delta_wrt must be one of {_VALID_DELTA_WRT}, got {dw!r}."
+                )
+            md_name = _format_mass_def(dh, dw)
+        else:
+            md = parse_mass_def(self.mass_def)
+            if md.kind == "vir":
+                if self.halo_convention == "legacy_dopplercib":
+                    raise ValueError(
+                        "halo_convention='legacy_dopplercib' does not support "
+                        "mass_def='vir'."
+                    )
+                if self.delta_h is not None:
+                    raise ValueError(
+                        f"mass_def='vir' is incompatible with delta_h={self.delta_h!r}."
+                    )
+                if self.delta_wrt is not None and self.delta_wrt != "crit":
+                    raise ValueError(
+                        f"mass_def='vir' requires delta_wrt='crit' or None, "
+                        f"got {self.delta_wrt!r}."
+                    )
+                dh = None
+                dw = "crit"
+                md_name = "vir"
+            else:
+                assert md.delta is not None
+                if self.delta_h is not None:
+                    dh_in = _validate_positive_finite("delta_h", self.delta_h)
+                    if dh_in != md.delta:
+                        raise ValueError(
+                            f"mass_def={md.name!r} conflicts with delta_h={self.delta_h!r}."
+                        )
+                if self.delta_wrt is not None and self.delta_wrt != md.kind:
+                    raise ValueError(
+                        f"mass_def={md.name!r} conflicts with delta_wrt={self.delta_wrt!r}."
+                    )
+                dh = md.delta
+                dw = md.kind
+                md_name = md.name
         object.__setattr__(self, "delta_h", dh)
+        object.__setattr__(self, "delta_wrt", dw)
+        object.__setattr__(self, "mass_def", md_name)
         object.__setattr__(
             self, "use_mean_concentration", bool(self.use_mean_concentration)
         )
@@ -1089,7 +1193,10 @@ class HaloStructure:
 
     def tree_flatten(
         self,
-    ) -> tuple[tuple[Array, ...], tuple[float, str, bool, str, bool]]:
+    ) -> tuple[
+        tuple[Array, ...],
+        tuple[float | None, str | None, bool, str, bool, str | None],
+    ]:
         children = (self.r_delta, self.c, self.r_s, self.nu, self.b_h)
         aux = (
             self.delta_h,
@@ -1097,16 +1204,17 @@ class HaloStructure:
             self.use_mean_concentration,
             self.halo_convention,
             self.use_cb,
+            self.mass_def,
         )
         return children, aux
 
     @classmethod
     def tree_unflatten(
         cls,
-        aux_data: tuple[float, str, bool, str, bool],
+        aux_data: tuple[float | None, str | None, bool, str, bool, str | None],
         children: tuple[Array, ...],
     ) -> "HaloStructure":
-        delta_h, delta_wrt, use_mean, halo_convention, use_cb = aux_data
+        delta_h, delta_wrt, use_mean, halo_convention, use_cb, mass_def = aux_data
         return cls(
             *children,
             delta_h=delta_h,
@@ -1114,6 +1222,7 @@ class HaloStructure:
             use_mean_concentration=use_mean,
             halo_convention=halo_convention,
             use_cb=use_cb,
+            mass_def=mass_def,
         )
 
     @classmethod
@@ -1121,8 +1230,9 @@ class HaloStructure:
         cls,
         grid: CosmologyGrid,
         *,
-        delta_h: float = 200.0,
-        delta_wrt: str = "mean",
+        mass_def: str | MassDefinition | None = None,
+        delta_h: float | None = None,
+        delta_wrt: str | None = None,
         use_mean_concentration: bool = False,
         halo_convention: str = "canonical",
         use_cb: bool = True,
@@ -1131,6 +1241,7 @@ class HaloStructure:
         """Compute and cache :class:`HaloStructure` from a :class:`CosmologyGrid`."""
         return compute_halo_structure(
             grid,
+            mass_def=mass_def,
             delta_h=delta_h,
             delta_wrt=delta_wrt,
             use_mean_concentration=use_mean_concentration,
@@ -1140,11 +1251,39 @@ class HaloStructure:
         )
 
 
+def _validate_custom_bh(b_h: ArrayLike, grid: CosmologyGrid) -> Array:
+    """Validate optional user-supplied custom ``b_h`` array shape, dtype, and finiteness."""
+    raw = jnp.asarray(b_h)
+    if jnp.issubdtype(raw.dtype, jnp.bool_):
+        raise TypeError(
+            f"Custom b_h override must be numeric, got boolean dtype {raw.dtype}."
+        )
+    b_h_arr = raw.astype(jnp.float64)
+    exp_shape = (grid.NMh, grid.Nz)
+    if b_h_arr.shape != exp_shape:
+        raise ValueError(
+            f"Custom b_h override expected shape {exp_shape}, got {b_h_arr.shape}."
+        )
+    try:
+        raw_np = np.asarray(jax.device_get(b_h_arr), dtype=np.float64)
+        if not bool(np.all(np.isfinite(raw_np))):
+            raise ValueError(
+                "Custom b_h override must be finite (contains NaN or Inf)."
+            )
+    except (
+        jax.errors.TracerArrayConversionError,
+        jax.errors.ConcretizationTypeError,
+    ):
+        pass
+    return b_h_arr
+
+
 def compute_halo_structure(
     grid: CosmologyGrid,
     *,
-    delta_h: float = 200.0,
-    delta_wrt: str = "mean",
+    mass_def: str | MassDefinition | None = None,
+    delta_h: float | None = None,
+    delta_wrt: str | None = None,
     use_mean_concentration: bool = False,
     halo_convention: str = "canonical",
     use_cb: bool = True,
@@ -1155,32 +1294,43 @@ def compute_halo_structure(
     Pure functional (no global JAX config mutation) and fully compatible with
     ``jax.jit``, ``jax.vmap``, and Phase-2 differentiation w.r.t. cosmological
     arrays stored in ``grid``. When wrapping with ``jax.jit``, pass
-    ``static_argnames=("delta_h", "delta_wrt", "use_mean_concentration",
-    "halo_convention", "use_cb")`` if varying those keyword flags.
+    ``static_argnames=("mass_def", "delta_h", "delta_wrt",
+    "use_mean_concentration", "halo_convention", "use_cb")`` if varying those
+    keyword flags.
+
+    Under ``halo_convention="canonical"`` (default), ``mass_def`` defaults to
+    ``"200m"`` and uses Option A (1-step CCL-style conversion): Diemer &
+    Kravtsov (2015) ``c_200c`` is evaluated at ``nu(R_L(M_{mdef}))`` and
+    converted to ``mass_def`` via :func:`convert_nfw_concentration`, ensuring
+    ``HMF``, ``b_h``, ``R_{mdef}``, ``c_{mdef}``, and
+    ``r_s = R_{mdef} / c_{mdef}`` are all self-consistent on the same
+    overdensity definition (supporting ``"200m"``, ``"200c"``, ``"500c"``,
+    ``"vir"``, and general ``"<N>m"`` / ``"<N>c"``).
 
     Args:
         grid: :class:`CosmologyGrid`.
-        delta_h: Overdensity threshold (default ``200.0``). Must be finite and
-            strictly positive.
-        delta_wrt: Overdensity reference for Tinker+2010 bias (``"mean"`` or
-            ``"crit"``, default ``"mean"``). Note ``r_delta`` is always w.r.t.
-            ``rho_crit(z)``.
+        mass_def: Canonical mass definition (e.g., ``"200m"``, ``"200c"``,
+            ``"500c"``, ``"vir"``). Mutually exclusive with ``delta_h`` /
+            ``delta_wrt``. Defaults to ``"200m"`` when all three are ``None``.
+        delta_h: Overdensity threshold (default ``200.0`` when ``mass_def`` is
+            ``None``). Must be finite and strictly positive.
+        delta_wrt: Overdensity reference (``"mean"`` or ``"crit"``, default
+            ``"mean"`` when ``mass_def`` is ``None``).
         use_mean_concentration: Use DK15 mean relation if ``True``, median if
             ``False`` (default).
         halo_convention: Coupled concentration + radius convention:
             - ``"canonical"`` (default): Lagrangian ``nu(R_L)`` in DK15
-              (arXiv:1407.4730) and comoving
-              ``r_delta = (1 + z) * r_delta_phys`` matching comoving ``grid.k``
-              (arXiv:2303.08752 §§3.1, 3.5).
+              (arXiv:1407.4730), comoving ``R_{mdef}``, and exact HK03
+              ``c_{200c} -> c_{mdef}`` conversion.
             - ``"legacy_dopplercib"``: Legacy :class:`SatProfile` / ``DopplerCIB``
               (commit ``5ebdf04``, ``hmf_unfw_bias.py``) parity using Eulerian
               ``nu(R_{200c,phys})`` and physical ``r_delta`` (emits a
               ``UserWarning``; see ``docs/LEGACY_PHYSICS_LEDGER.md``).
         use_cb: If ``True`` (default, Castorina+2014 / Costanzi+2013 massive-
             neutrino prescription), evaluates ``R_L``, ``sigma(R)``, ``nu``,
-            DK15 ``c``, and ``b_h`` using CDM+baryon quantities (``pk_cb_grid``,
-            ``mean_cb_density0``, ``Ocb_z``). Identical to ``use_cb=False`` when
-            ``grid.mnu == 0``.
+            DK15 ``c``, ``"mean"`` overdensity ``Delta_c(z)``, and ``b_h``
+            using CDM+baryon quantities (``pk_cb_grid``, ``mean_cb_density0``,
+            ``Ocb_z``). Identical to ``use_cb=False`` when ``grid.mnu == 0``.
         b_h: Optional user-supplied custom halo bias array of shape
             ``(grid.NMh, grid.Nz)`` [dimensionless]. When provided, bypasses
             :func:`tinker10_bias` and stores the validated array directly on
@@ -1190,41 +1340,45 @@ def compute_halo_structure(
         :class:`HaloStructure` pytree containing ``(r_delta, c, r_s, nu, b_h)``.
 
     Raises:
-        ValueError: If ``delta_h`` is non-finite or ``<= 0``, if
-            ``delta_wrt`` or ``halo_convention`` is invalid, if ``b_h`` has
-            wrong shape, or if ``halo_convention == "canonical"`` with
-            ``delta_h != 200.0`` (outside the DK15 ``c_200c`` calibration regime
-            where ``R_Delta`` and ``c_Delta`` must be computed like-for-like).
+        ValueError: If both ``mass_def`` and ``delta_h``/``delta_wrt`` are
+            passed, if any flag/value is invalid, if ``b_h`` has wrong shape,
+            if ``mass_def="vir"`` with ``halo_convention="legacy_dopplercib"``,
+            or if ``mass_def="vir"`` on a non-flat cosmology grid.
     """
-    dh = _validate_positive_finite("delta_h", delta_h)
-    if delta_wrt not in _VALID_DELTA_WRT:
-        raise ValueError(
-            f"delta_wrt must be one of {_VALID_DELTA_WRT}, got {delta_wrt!r}."
-        )
     if halo_convention not in _VALID_HALO_CONVENTIONS:
         raise ValueError(
             f"halo_convention must be one of {_VALID_HALO_CONVENTIONS}, "
             f"got {halo_convention!r}."
         )
+    if mass_def is not None and (delta_h is not None or delta_wrt is not None):
+        raise ValueError(
+            "Pass either 'mass_def' or ('delta_h'/'delta_wrt'), not both."
+        )
+    if mass_def is not None:
+        mdef = parse_mass_def(mass_def)
+    else:
+        dh = _validate_positive_finite(
+            "delta_h", 200.0 if delta_h is None else delta_h
+        )
+        dw = "mean" if delta_wrt is None else delta_wrt
+        if dw not in _VALID_DELTA_WRT:
+            raise ValueError(
+                f"delta_wrt must be one of {_VALID_DELTA_WRT}, got {dw!r}."
+            )
+        mdef = parse_mass_def(_format_mass_def(dh, dw))
 
     is_legacy = halo_convention == "legacy_dopplercib"
-    if not is_legacy and dh != 200.0:
-        raise ValueError(
-            f"compute_halo_structure(..., halo_convention='canonical') only "
-            f"supports delta_h=200.0 (got delta_h={dh:g}): we are no longer "
-            f"in the Delta=200c Diemer & Kravtsov (2015) calibration regime, "
-            f"so R_Delta and c_Delta must both be computed like-for-like at "
-            f"the same overdensity definition (e.g., via an explicit NFW "
-            f"mass-definition conversion) rather than mixing R_{{Delta,c}} "
-            f"with c_200c. Use halo_convention='legacy_dopplercib' strictly "
-            f"for legacy SatProfile parity."
-        )
-
     if is_legacy:
+        if mdef.kind == "vir":
+            raise ValueError(
+                "halo_convention='legacy_dopplercib' does not support mass_def='vir'."
+            )
+        assert mdef.delta is not None
+        dh_leg = mdef.delta
         extra_delta = (
-            f" Additionally, delta_h={dh:g} != 200 pairs R_{{Delta,c}} with "
+            f" Additionally, delta_h={dh_leg:g} != 200 pairs R_{{Delta,c}} with "
             f"unconverted DK15 c_200c."
-            if dh != 200.0
+            if dh_leg != 200.0
             else ""
         )
         warnings.warn(
@@ -1238,50 +1392,106 @@ def compute_halo_structure(
             stacklevel=2,
         )
 
-    r200 = r_delta(grid, delta_h=dh, comoving_radius=not is_legacy)
+        r200 = r_delta(grid, delta_h=dh_leg, comoving_radius=False)
+        nu = peak_height_nu(grid, use_cb=use_cb)
+        c = diemer_kravtsov_concentration(
+            grid,
+            r200=r200,
+            delta_h=dh_leg,
+            use_mean=use_mean_concentration,
+            nu_def="r_delta",
+            nu=None,
+            use_cb=use_cb,
+            _warn_legacy=False,
+        )
+        rs = r200 / c
+        if b_h is not None:
+            b_h_arr = _validate_custom_bh(b_h, grid)
+        else:
+            om_ref = (
+                grid.matter_omega_z(use_cb=use_cb)
+                if mdef.kind == "crit"
+                else None
+            )
+            b_h_arr = tinker10_bias(
+                nu,
+                delta_h=dh_leg,
+                delta_wrt=mdef.kind,
+                Om_z=om_ref,
+            )
+        return HaloStructure(
+            r_delta=r200,
+            c=c,
+            r_s=rs,
+            nu=nu,
+            b_h=b_h_arr,
+            delta_h=dh_leg,
+            delta_wrt=mdef.kind,
+            use_mean_concentration=bool(use_mean_concentration),
+            halo_convention="legacy_dopplercib",
+            use_cb=bool(use_cb),
+            mass_def=mdef.name,
+        )
+
+    # Canonical harmonized path (Option A: 1-step CCL-style conversion from DK15 c_200c).
     nu = peak_height_nu(grid, use_cb=use_cb)
-    c = diemer_kravtsov_concentration(
+    c_200c = diemer_kravtsov_concentration(
         grid,
-        r200=r200 if is_legacy else None,
-        delta_h=dh,
         use_mean=use_mean_concentration,
-        nu_def="r_delta" if is_legacy else "lagrangian",
-        nu=None if is_legacy else nu,
+        nu_def="lagrangian",
+        nu=nu,
         use_cb=use_cb,
         _warn_legacy=False,
     )
-    rs = r200 / c
-    if b_h is not None:
-        b_h_arr = jnp.asarray(b_h, dtype=jnp.float64)
-        exp_shape = (grid.NMh, grid.Nz)
-        if b_h_arr.shape != exp_shape:
-            raise ValueError(
-                f"Custom b_h override expected shape {exp_shape}, got {b_h_arr.shape}."
-            )
-        try:
-            if bool(jnp.any(~jnp.isfinite(b_h_arr))):
-                raise ValueError(
-                    "Custom b_h override must be finite (contains NaN or Inf)."
-                )
-        except jax.errors.TracerBoolConversionError:
-            pass
+    r_del = halo_radius(grid, mdef, comoving_radius=True, use_cb=use_cb)
+    delta_c_target = (
+        None
+        if mdef.name == "200c"
+        else _mass_def_delta_crit(grid, mdef, use_cb=use_cb)
+    )
+    if mdef.name == "200c":
+        c = c_200c
     else:
-        om_ref = grid.matter_omega_z(use_cb=use_cb) if delta_wrt == "crit" else None
+        assert delta_c_target is not None
+        c = convert_nfw_concentration(
+            c_200c, (delta_c_target / 200.0)[None, :]
+        )
+    rs = r_del / c
+
+    if b_h is not None:
+        b_h_arr = _validate_custom_bh(b_h, grid)
+    elif mdef.kind == "mean":
+        assert mdef.delta is not None
+        b_h_arr = tinker10_bias(nu, delta_h=mdef.delta, delta_wrt="mean")
+    elif mdef.kind == "crit":
+        assert mdef.delta is not None
         b_h_arr = tinker10_bias(
             nu,
-            delta_h=dh,
-            delta_wrt=delta_wrt,
-            Om_z=om_ref,
+            delta_h=mdef.delta,
+            delta_wrt="crit",
+            Om_z=grid.matter_omega_z(use_cb=use_cb),
         )
+    else:
+        # BN98 Delta_vir,c(z) uses total Om_z (expansion history); dividing by
+        # Ocb_z under use_cb=True gives Delta_vir,cb(z) = rho_vir / rho_cb(z).
+        assert delta_c_target is not None
+        b_h_arr = tinker10_bias(
+            nu,
+            delta_h=delta_c_target,
+            delta_wrt="crit",
+            Om_z=grid.matter_omega_z(use_cb=use_cb),
+        )
+
     return HaloStructure(
-        r_delta=r200,
+        r_delta=r_del,
         c=c,
         r_s=rs,
         nu=nu,
         b_h=b_h_arr,
-        delta_h=dh,
-        delta_wrt=delta_wrt,
+        delta_h=mdef.delta,
+        delta_wrt="crit" if mdef.kind == "vir" else mdef.kind,
         use_mean_concentration=bool(use_mean_concentration),
-        halo_convention=halo_convention,
+        halo_convention="canonical",
         use_cb=bool(use_cb),
+        mass_def=mdef.name,
     )

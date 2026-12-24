@@ -6,6 +6,16 @@ profiles (:data:`HALO_PROFILE_REGISTRY`: ``"nfw"``, ``"exp"``, ``"mixed"``,
 extensible to future tSZ/kSZ gas profiles via :data:`ProfileFn`).
 """
 
+from .mass_defs import (
+    MassDefConversion,
+    MassDefinition,
+    bryan_norman_delta_vir,
+    convert_nfw_concentration,
+    convert_nfw_mass_def,
+    halo_radius,
+    nfw_enclosed_mass_factor,
+    parse_mass_def,
+)
 from .profiles import (
     EXP_PROFILE_SPEC,
     HALO_PROFILE_REGISTRY,
@@ -39,6 +49,14 @@ from .structure import (
 __all__ = [
     "HaloStructure",
     "compute_halo_structure",
+    "MassDefinition",
+    "MassDefConversion",
+    "parse_mass_def",
+    "bryan_norman_delta_vir",
+    "nfw_enclosed_mass_factor",
+    "convert_nfw_concentration",
+    "halo_radius",
+    "convert_nfw_mass_def",
     "tophat_window",
     "dln_tophat_window_dlnx",
     "lagrangian_radius",

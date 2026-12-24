@@ -311,7 +311,7 @@ def test_magnification_assembly_halofit_vs_halo_model_and_cache(camb_env):
 
     mm_hf, mm_hm = np.asarray(_ang_jit(g, mu_hf, ell=ell).cl_clust), np.asarray(_ang_jit(g, mu_hm, structure=st, ell=ell, hmalpha=0.7).cl_clust)
     gm_hf, gm_hm = np.asarray(_ang_jit(g, gal, mu_hf, structure=st, ell=ell, hmalpha=0.7).cl_clust), np.asarray(_ang_jit(g, gal, mu_hm, structure=st, ell=ell, hmalpha=0.7).cl_clust)
-    assert abs(mm_hf[0] / mm_hm[0] - 1.0) < 0.05 and abs(mm_hf[-1] / mm_hm[-1] - 1.0) > 0.05
+    assert abs(mm_hf[0] / mm_hm[0] - 1.0) < 0.05 and abs(mm_hf[-1] / mm_hm[-1] - 1.0) > 2.0 * abs(mm_hf[0] / mm_hm[0] - 1.0)
     lo_gm, hi_gm = abs(gm_hf[0] / gm_hm[0] - 1.0), abs(gm_hf[-1] / gm_hm[-1] - 1.0)
     assert lo_gm < 0.02 and hi_gm > 2.0 * lo_gm
     mu_neg = MagnificationTracer.from_survey(g, _survey(g, mag_alpha=0.5), matter_model="halofit")
