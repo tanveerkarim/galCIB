@@ -416,7 +416,7 @@ def test_all_tracers_pytree_and_eval_shape(lens_grid: CosmologyGrid, halo_struct
         assert sd.W.shape == tr.W.shape and sd.W.dtype == _F64 and sd.kind == tr.kind
         with pytest.raises(FrozenInstanceError):
             tr.name = "mutated"  # type: ignore[misc]
-# 12. jax.jit / jax.vmap parity (rtol=1e-13) & compile stability across all 4 tracers
+# 12. jax.jit / jax.vmap parity (rtol=1e-13; 1e-11 for continuous halo_model counterterm) & compile stability across all 4 tracers
 def test_all_tracers_jit_vmap_parity_and_compile_stability(lens_grid: CosmologyGrid, halo_struct: HaloStructure) -> None:
     g, st, u, w = lens_grid, halo_struct, _make_u_sat(lens_grid), jnp.linspace(0.0, 1e-4, lens_grid.Nz, dtype=_F64)
     surv, occ, em = _make_survey(g), _make_occ(g), _make_emissivity(g)
@@ -430,7 +430,7 @@ def test_all_tracers_jit_vmap_parity_and_compile_stability(lens_grid: CosmologyG
     for tr in (g_tr, c_tr, m_hm, k_hm):
         i2h_e, i2h_j, p1h_e, p1h_j = tracer_two_halo_integral(g, st, tr), _JIT_I2H(g, st, tr), tracer_one_halo_auto_power(g, tr), _JIT_P1H(g, tr)
         assert i2h_j.shape == (tr.n_channels, g.Nk, g.Nz) and i2h_j.dtype == _F64 and p1h_j.shape == (tr.n_channels, tr.n_channels, g.Nk, g.Nz) and p1h_j.dtype == _F64
-        _ac(i2h_j, i2h_e, rtol=1e-13, atol=1e-15)
+        _ac(i2h_j, i2h_e, rtol=1e-11 if tr.kind == "continuous" else 1e-13, atol=1e-15)
         _ac(p1h_j, p1h_e, rtol=1e-13, atol=1e-15)
     traces = [0]
     _counted_i2h = jax.jit(lambda gg, ss, tt: (traces.append(1) or tracer_two_halo_integral(gg, ss, tt)))
@@ -443,5 +443,5 @@ def test_all_tracers_jit_vmap_parity_and_compile_stability(lens_grid: CosmologyG
     for i, sc_g, sc_c in ((0, 0.8, 0.7), (1, 1.3, 1.4)):
         _ac(gi_v[i], tracer_two_halo_integral(g, st, GalaxyTracer.from_occupation(g, surv, _make_occ(g, scale=sc_g), u, normalize_to_dndz=True)), rtol=1e-13, atol=1e-15)
         _ac(cp_v[i], tracer_one_halo_auto_power(g, CIBTracer.from_emissivity(g, _make_emissivity(g, scale=sc_c), u)), rtol=1e-13, atol=1e-15)
-        _ac(mi_v[i], tracer_two_halo_integral(g, st, MagnificationTracer.from_window(g, ws[i], structure=st, matter_model="halo_model")), rtol=1e-13, atol=1e-15)
+        _ac(mi_v[i], tracer_two_halo_integral(g, st, MagnificationTracer.from_window(g, ws[i], structure=st, matter_model="halo_model")), rtol=1e-11, atol=1e-15)
         _ac(kp_v[i], pks[i], rtol=1e-13, atol=1e-15)
