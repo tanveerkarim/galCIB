@@ -114,7 +114,6 @@ def halo_env(camb_grid_mnu, planck_bandpasses_512):
     cov = _knox_cov(c_gg, c_gI, c_II, w_bp @ ell_np, np.array([150., 250., 450., 650.]))
     return model, p, windows, raw_sl, bp_sl, vec_bp, cov
 
-# 1. Multi-probe Knox covariance conditioning & SciPy Cholesky parity
 def test_knox_covariance_conditioning_and_scipy_parity(halo_env):
     """Preconditioned Cholesky beats block/raw kappa by orders of magnitude; matches SciPy."""
     _, _, _, _, bp_sl, vec_bp, cov = halo_env
@@ -146,7 +145,6 @@ def test_knox_covariance_conditioning_and_scipy_parity(halo_env):
     w_res = np.asarray(whiten(vec_bp - data, chol_d))
     npt.assert_allclose(-0.5 * float(np.dot(w_res, w_res)), float(_ll_jit(vec_bp, data, chol_d, include_norm=False)), rtol=1e-13, atol=0.0)
 
-# 2. Exact linear invariance of bandpower window projection & Jacobian
 def test_bandpower_window_linear_invariance_and_jacobian():
     """Non-unit row sums preserved; all mapping modes match explicit B_full and jacfwd == B_full."""
     rng, n_ell = np.random.default_rng(11), 10
@@ -172,7 +170,6 @@ def test_bandpower_window_linear_invariance_and_jacobian():
     jac_proj = np.asarray(jax.jacfwd(lambda v: project_bandpowers(v, slices, windows, n_ell))(jnp.asarray(vec)))
     npt.assert_allclose(jac_proj, b_full, rtol=1e-14, atol=1e-14, err_msg="jacfwd(project_bandpowers) != B_full")
 
-# 3. Exact analytic gaussian_loglike gradients w.r.t. parameters and covariance
 def test_gaussian_loglike_analytic_param_and_cov_gradients():
     """Analytic -A^T C^-1 (m - d), Hessian -A^T C^-1 A, and d logL / dC match SciPy."""
     rng = np.random.default_rng(23)
@@ -208,7 +205,6 @@ def test_gaussian_loglike_analytic_param_and_cov_gradients():
     g_s_none = np.asarray(jax.grad(lambda c: gaussian_loglike(m_s, d_s, prepare_covariance(c, precondition="none")))(jnp.asarray(c_unit)))
     npt.assert_allclose(g_s_none, g_s_diag, rtol=1e-12, atol=1e-12 * float(np.max(np.abs(g_s_diag))))
 
-# 4. HaloModel gaussian_loglike gradient vs central finite differences
 def test_halomodel_gaussian_loglike_grad_vs_central_fd(halo_env):
     """jax.grad(gaussian_loglike) on HaloModel matches central FD (smooth <1e-6, Mpeak <5e-4)."""
     model, base_p, windows, raw_sl, _, vec_bp, cov = halo_env
@@ -226,7 +222,6 @@ def test_halomodel_gaussian_loglike_grad_vs_central_fd(halo_env):
             rel = abs(float(grad_ad[i]) - fd) / max(abs(fd), 1e-12)
             assert rel < (5e-4 if name == "cib.log10Mpeak" else 1e-6), f"{name}: AD={grad_ad[i]:.8e}, FD={fd:.8e}, rel={rel:.3e}"
 
-# 5. fisher_matrix fwd/rev parity, SciPy parity, PSD, and 1D/2D PSD prior additivity
 def test_fisher_matrix_modes_scipy_parity_and_priors():
     """jacfwd == jacrev, F == J^T C^-1 J == W^T W >= 0, and 1D/2D PSD priors are additive."""
     rng = np.random.default_rng(31)
@@ -257,8 +252,16 @@ def test_fisher_matrix_modes_scipy_parity_and_priors():
         npt.assert_allclose(np.asarray(rp.fisher), f_np + pp_mat, rtol=1e-13, atol=0.0, err_msg=f"{label} prior additivity")
         wp = np.asarray(rp.whitened_jacobian)
         npt.assert_allclose(wp.T @ wp, np.asarray(rp.fisher), rtol=1e-13, atol=0.0)
-    # B3 (1D sqrt(0) AD is finite/NaN-free: [1, 0, 1] at ReLU kink pp=0) & I1 (tiny-scale indefinite 2D prior / raw-F zero-diag rejection).
-    npt.assert_allclose(np.asarray(jax.grad(lambda p: jnp.sum(fisher_matrix(pred, th0, chol, prior_precision=p).fisher))(jnp.array([4.0, 0.0, 9.0]))), np.array([1.0, 0.0, 1.0]), rtol=1e-12, atol=0.0)
+    # F2 (B3/B4): F(P) is affine in P -> dF/dP = I everywhere (incl. pp=0 & repeated evals),
+    # and I1 (tiny-scale indefinite 2D prior / raw-F zero-diag rejection).
+    pp_z = jnp.array([4.0, 0.0, 9.0])
+    npt.assert_allclose(np.asarray(jax.grad(lambda p: jnp.sum(fisher_matrix(pred, th0, chol, prior_precision=p).fisher))(pp_z)), np.ones(3), rtol=1e-12, atol=0.0)
+    p2_rep = jnp.diag(jnp.array([1.0, 1.0, 0.0]))
+    npt.assert_allclose(np.asarray(jax.grad(lambda P: jnp.trace(fisher_matrix(pred, th0, chol, prior_precision=P).fisher))(p2_rep)), np.eye(3), rtol=1e-12, atol=1e-12)
+    sm_pp = lambda p: fisher_diagnostics(fisher_matrix(pred, th0, chol, prior_precision=p).fisher).sigma_marg[1]  # noqa: E731
+    g_sm = float(jax.grad(sm_pp)(pp_z)[1])
+    fd_sm = (float(sm_pp(pp_z.at[1].set(1e-6))) - float(sm_pp(pp_z))) / 1e-6
+    npt.assert_allclose(g_sm, fd_sm, rtol=1e-5, atol=0.0)
     with pytest.raises(ValueError):
         fisher_matrix(lambda th: th, jnp.zeros(2), jnp.eye(2), prior_precision=np.array([[1e-10, 2e-10], [2e-10, 1e-10]]))
     with pytest.raises(ValueError):
@@ -267,7 +270,6 @@ def test_fisher_matrix_modes_scipy_parity_and_priors():
     tiny_w = jnp.array([[1e-200, 0.0], [0.0, 1.0]])
     assert int(fisher_diagnostics(FisherResult(tiny_w.T @ tiny_w, tiny_w, tiny_w, jnp.zeros(2), ("a", "b"))).effective_rank) == 2
 
-# 6. Full-rank HaloModel fisher_from_model parity & diagnostics vs SciPy
 def test_fisher_from_model_full_rank_parity_and_diagnostics(halo_env):
     """Full-rank DESI ELG x Planck HFI Fisher matches manual, FD, and SciPy SVD/pinv."""
     model, base_p, windows, raw_sl, _, _, cov = halo_env
@@ -299,7 +301,6 @@ def test_fisher_from_model_full_rank_parity_and_diagnostics(halo_env):
     npt.assert_allclose(np.diag(corr), np.ones(len(_FULL_PARAMS)), rtol=1e-12, atol=0.0)
     assert np.all(np.abs(corr) <= 1.0 + 1e-12)
 
-# 7. Degeneracy detection: exact eta_max-log10L0 null mode & near-degenerate gamma_dust
 def test_fisher_degeneracy_eta_max_log10L0_and_gamma_dust(halo_env):
     """Unfixing eta_max & gamma_dust triggers exact null mode (<1e-12) and near-null (<1e-2)."""
     model, base_p, windows, _, _, _, cov = halo_env
@@ -322,7 +323,6 @@ def test_fisher_degeneracy_eta_max_log10L0_and_gamma_dust(halo_env):
     assert "cib.gamma_dust" in {n for n, _ in modes[-2]["loadings"]}
     assert "Degenerate modes" in diag.format_summary(tol=1e-2)
 
-# 8. Scale invariance of W_hat SVD diagnostics under 1e-6 .. 1e6 re-scaling
 def test_fisher_diagnostics_parameter_rescaling_invariance():
     """W_hat singular_values, cond, corr, and deg_factor are invariant across 12 dex re-scaling."""
     rng, cov = np.random.default_rng(43), np.diag([1e-8, 1e-4, 1.0, 1e3, 1e6, 1e9])
@@ -341,7 +341,6 @@ def test_fisher_diagnostics_parameter_rescaling_invariance():
     npt.assert_allclose(np.asarray(d2.sigma_marg) * scales, np.asarray(d1.sigma_marg), rtol=1e-12, atol=0.0)
     assert float(d2.raw_condition_number) > 1e18 * float(d1.raw_condition_number)
 
-# 9. Zero-sensitivity parameter & nonzero-diagonal dropped null subspace
 def test_fisher_zero_sensitivity_and_dropped_null_subspace():
     """Zero-sensitivity and dropped-subspace params report sigma_marg=inf, zero param_cov row/col."""
     w_zero = np.array([[2.0, 0.0, 0.5], [0.5, 0.0, 3.0], [1.0, 0.0, -1.0]])
@@ -361,7 +360,6 @@ def test_fisher_zero_sensitivity_and_dropped_null_subspace():
     npt.assert_array_equal(np.asarray(dd.param_cov)[5, :], 0.0)
     npt.assert_array_equal(np.asarray(dd.corr_matrix)[5, :], 0.0)
 
-# 10. Underdetermined N_data < N_p: rank <= N_data & orthogonal null space
 def test_fisher_underdetermined_nullspace_orthogonality():
     """When N_data < N_p, effective_rank <= N_data, V is orthonormal, W @ v_null == 0."""
     a_base = np.random.default_rng(59).normal(size=(3, 7))
@@ -377,8 +375,13 @@ def test_fisher_underdetermined_nullspace_orthogonality():
     npt.assert_allclose(w_hat @ vt[2:].T, 0.0, rtol=0.0, atol=1e-13)
     f_hat = w_hat.T @ w_hat
     npt.assert_allclose(f_hat @ spla.pinv(f_hat, rtol=1e-12) @ f_hat, f_hat, rtol=1e-12, atol=1e-12)
+    # F1: multi-seed raw-F singular-rank resolution (sqrt(eps) floor prevents false full-rank).
+    for seed in range(50):
+        j_s = np.random.default_rng(1000 + seed).normal(size=(20, 4))
+        j_s[:, 3] = j_s[:, 0] + 2.0 * j_s[:, 1]
+        d_raw = fisher_diagnostics(j_s.T @ j_s)
+        assert int(d_raw.effective_rank) == 3 and d_raw.is_singular, f"seed {seed}: rank={int(d_raw.effective_rank)}"
 
-# 11. vmap + grad NaN/VJP isolation across valid + invalid covariances & vectors
 def test_vmap_grad_nan_isolation_covariances_and_vectors():
     """Invalid sibling covariances/vectors emit NaN with zero 0*NaN leakage into valid siblings."""
     c_ok0 = jnp.array([[4.0, 20.0, 0.005], [20.0, 1e4, 0.25], [0.005, 0.25, 1e-4]])  # strictly SPD (corr ~ 0.1-0.25)
@@ -416,7 +419,6 @@ def test_vmap_grad_nan_isolation_covariances_and_vectors():
         assert np.isnan(float(mv_vals[idx]))
         npt.assert_array_equal(np.asarray(mv_grads[idx]), 0.0)
 
-# 12. vmap Fisher/diagnostics NaN isolation & pytree round-trip
 def test_fisher_vmap_nan_isolation_and_pytree_roundtrip():
     """Traced invalid cov/prior stay isolated under vmap; all pytrees round-trip cleanly."""
     a = jnp.array([[1.0, 0.2], [0.3, 2.0], [-0.5, 1.0]])

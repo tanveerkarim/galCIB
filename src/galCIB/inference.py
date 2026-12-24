@@ -549,6 +549,13 @@ def prepare_covariance(
 def whiten(x: ArrayLike, cov: CholeskyCovariance | ArrayLike) -> Array:
     """Apply the preconditioned whitening operator ``L_tilde^-1 D^-1 x``.
 
+    Note:
+        Overflowing entries/columns are masked before differentiable ops so they
+        cannot leak ``0 * Inf = NaN`` VJPs into valid siblings. Huge-but-finite
+        whitened columns (``~4.5e307``) can still overflow the backward
+        ``solve_triangular`` VJP on shared ``L`` (far outside physical ranges
+        under Jacobi preconditioning).
+
     Args:
         x: Residual vector of shape ``(N,)`` or Jacobian matrix of shape ``(N, M)``.
         cov: Precomputed :class:`CholeskyCovariance` or raw SPD matrix ``(N, N)``.
@@ -696,12 +703,17 @@ class FisherResult:
         )
 
 
-def _prior_sqrt_factor(prior_precision: ArrayLike, n_p: int) -> Array:
-    """Return square-root factor ``R`` of shape ``(Np, Np)`` with ``R^T R = P_prior``.
+def _prior_factor_and_matrix(
+    prior_precision: ArrayLike, n_p: int
+) -> tuple[Array, Array]:
+    """Return ``(R_prior, P_sym)`` with ``R_prior^T R_prior = P_sym = P_prior``.
 
-    Note:
-        The 2D branch uses ``jnp.linalg.eigh`` and is therefore not AD-safe at
-        repeated eigenvalues (including repeated zeros).
+    ``P_sym`` is formed linearly without ``sqrt``/``eigh`` in its AD graph so
+    ``FisherResult.fisher = sym(W_data^T W_data) + P_sym`` has exact identity
+    derivatives everywhere (including zero and repeated eigenvalues). Strict
+    ``diag < 0`` and exact-zero off-diagonal checks on zero-diagonal rows/cols
+    are intentional. ``R_prior`` uses ``jnp.linalg.eigh`` for 2D priors and is
+    not AD-safe at repeated eigenvalues (including repeated zeros).
     """
     pp = _check_numeric_array(prior_precision, "prior_precision")
     if pp.ndim == 1:
@@ -710,9 +722,11 @@ def _prior_sqrt_factor(prior_precision: ArrayLike, n_p: int) -> Array:
         pp_raw = jax.lax.stop_gradient(pp)
         bad = jnp.any((~jnp.isfinite(pp_raw)) | (pp_raw < 0.0))
         _check_concrete(bad, "1D prior_precision must be finite and >= 0.")
+        p_sym = jnp.where(bad, jnp.nan, jnp.diag(jnp.where(bad, 0.0, pp)))
         is_pos = (~bad) & (pp_raw > 0.0)
         pp_sqrt = jnp.where(is_pos, jnp.sqrt(jnp.where(is_pos, pp, 1.0)), 0.0)
-        return jnp.where(bad, jnp.nan, jnp.diag(pp_sqrt))
+        r_mat = jnp.where(bad, jnp.nan, jnp.diag(pp_sqrt))
+        return r_mat, p_sym
     if pp.ndim == 2:
         if pp.shape != (n_p, n_p):
             raise ValueError(
@@ -741,18 +755,23 @@ def _prior_sqrt_factor(prior_precision: ArrayLike, n_p: int) -> Array:
         safe_pp = jnp.where(
             bad_in, jnp.zeros((n_p, n_p), dtype=jnp.float64), 0.5 * (pp + pp.T)
         )
-        evals, evecs = jnp.linalg.eigh(safe_pp)
-        ev_raw = jax.lax.stop_gradient(evals)
-        ev_max = jnp.max(jnp.abs(ev_raw))
-        bad_psd = (~bad_in) & (ev_max > 0.0) & jnp.any(ev_raw < -DEFAULT_SYM_RTOL * ev_max)
+        # Probe PSD on stop_gradient input so P_sym has zero eigh in its AD graph.
+        ev_probe = jnp.linalg.eigvalsh(jax.lax.stop_gradient(safe_pp))
+        ev_max = jnp.max(jnp.abs(ev_probe))
+        bad_psd = (~bad_in) & (ev_max > 0.0) & jnp.any(ev_probe < -DEFAULT_SYM_RTOL * ev_max)
         _check_concrete(bad_psd, "2D prior_precision must be positive semidefinite (PSD).")
+        bad_all = bad_in | bad_psd
+        p_sym = jnp.where(bad_all, jnp.nan, safe_pp)
+
+        safe_pp_r = jnp.where(bad_all, jnp.zeros((n_p, n_p), dtype=jnp.float64), safe_pp)
+        evals, evecs = jnp.linalg.eigh(safe_pp_r)
         eig_pos = jnp.maximum(evals, 0.0)
         eig_is_pos = eig_pos > 0.0
         eig_sqrt = jnp.where(
             eig_is_pos, jnp.sqrt(jnp.where(eig_is_pos, eig_pos, 1.0)), 0.0
         )
-        r_mat = eig_sqrt[:, None] * evecs.T
-        return jnp.where(bad_in | bad_psd, jnp.nan, r_mat)
+        r_mat = jnp.where(bad_all, jnp.nan, eig_sqrt[:, None] * evecs.T)
+        return r_mat, p_sym
     raise ValueError(f"prior_precision must be 1D or 2D, got ndim={pp.ndim}.")
 
 
@@ -765,12 +784,20 @@ def fisher_matrix(
     prior_precision: ArrayLike | None = None,
     jac_mode: str = "fwd",
 ) -> FisherResult:
-    """Compute the exact Gauss-Newton Fisher matrix ``F = W^T W`` via AD.
+    """Compute the exact Gauss-Newton Fisher matrix ``F = J^T C^-1 J + P`` via AD.
 
     Uses ``jax.jacfwd`` by default (avoiding ``jax.hessian`` moving-kink bias
     on ``sfr_sub``; see :func:`~galCIB.physics.cib.sfr.evaluate_sfr`) and works
-    in the preconditioned Cholesky basis ``W = L_tilde^-1 D^-1 J`` without ever
-    forming ``C^-1``.
+    in the preconditioned Cholesky basis ``W_data = L_tilde^-1 D^-1 J`` without
+    ever forming ``C^-1``. Any ``prior_precision`` is added linearly to
+    ``fisher`` (exact identity derivative ``dF/dP = I`` even at zero or
+    repeated eigenvalues), while its square-root factor ``R_prior`` is appended
+    to ``whitened_jacobian`` for SVD diagnostics.
+
+    Note:
+        Gradients of ``fisher_diagnostics(FisherResult)`` w.r.t.
+        ``prior_precision`` are unsupported at zero or repeated prior
+        eigenvalues; differentiate ``fisher_diagnostics(res.fisher)`` instead.
 
     Args:
         predict_fn: Differentiable callable ``theta -> pred_vec`` returning ``(Ndata,)``.
@@ -778,7 +805,7 @@ def fisher_matrix(
         cov: Precomputed :class:`CholeskyCovariance` or raw SPD matrix ``(Ndata, Ndata)``.
         param_names: Optional sequence of ``Np`` unique parameter names.
         prior_precision: Optional 1D non-negative ``(Np,)`` or 2D symmetric PSD
-            ``(Np, Np)`` Gaussian prior precision matrix added in square-root form.
+            ``(Np, Np)`` Gaussian prior precision matrix.
         jac_mode: ``"fwd"`` (default ``jax.jacfwd``) or ``"rev"`` (``jax.jacrev``).
 
     Returns:
@@ -805,13 +832,16 @@ def fisher_matrix(
             f"Jacobian shape {jac.shape} does not match expected ({chol.n_data}, {n_p})."
         )
     w_data = whiten(jac, chol)
+    f_data_raw = jnp.matmul(w_data.T, w_data)
+    f_data = 0.5 * (f_data_raw + f_data_raw.T)
     if prior_precision is not None:
-        r_prior = _prior_sqrt_factor(prior_precision, n_p)
+        r_prior, p_sym = _prior_factor_and_matrix(prior_precision, n_p)
         w = jnp.concatenate([w_data, r_prior], axis=0)
+        f_tot = f_data + p_sym
+        fisher = 0.5 * (f_tot + f_tot.T)
     else:
         w = w_data
-    f_raw = jnp.matmul(w.T, w)
-    fisher = 0.5 * (f_raw + f_raw.T)
+        fisher = f_data
     return FisherResult(
         fisher=fisher,
         jacobian=jac,
@@ -915,12 +945,14 @@ class FisherDiagnostics:
     Attributes:
         sigma_unmarg: Unmarginalized 1-sigma errors ``1/sqrt(F_aa)``, shape ``(Np,)``.
         sigma_marg: Marginalized 1-sigma errors ``sqrt(C_aa)``, shape ``(Np,)``.
-        param_cov: Parameter covariance (Moore-Penrose pseudoinverse if singular),
-            shape ``(Np, Np)``.
+        param_cov: Parameter covariance (truncated pseudoinverse in the
+            column-standardised basis, ``D^-1 F_hat^+ D^-1``; equals ``F^-1``
+            when full rank, differs from unscaled Moore-Penrose ``F^+`` when
+            singular), shape ``(Np, Np)``.
         corr_matrix: Correlation matrix ``C_ab / sqrt(C_aa C_bb)``, shape ``(Np, Np)``.
         degeneracy_factor: ``sigma_marg / sigma_unmarg`` (``>= 1`` for full-rank
-            PSD Fisher matrices; may be ``< 1`` under Moore-Penrose pseudoinverse
-            on rank-deficient matrices), shape ``(Np,)``.
+            PSD Fisher matrices; may be ``< 1`` for the standardised truncated
+            pseudoinverse on rank-deficient matrices), shape ``(Np,)``.
         singular_values: Descending singular values of column-normalized ``W_hat``
             (scale-invariant), shape ``(Np,)``.
         raw_singular_values: Descending singular values of raw ``W``, shape ``(Np,)``.
@@ -1051,6 +1083,22 @@ def fisher_diagnostics(
     condition number is never squared and diagnostics are invariant to mixing
     parameter units (``dex``, ``sr``, ``Jy``, ``Jy^2/sr``).
 
+    Note:
+        - When singular, ``param_cov`` is the truncated pseudoinverse in the
+          column-standardised basis, ``D^-1 F_hat^+ D^-1`` (equals ``F^-1`` when
+          full rank; differs from unscaled Moore-Penrose ``F^+`` when singular).
+        - On the raw 2D Fisher matrix branch, taking ``sqrt`` of ``eigh(F_hat)``
+          eigenvalues lifts ``~eps`` rounding noise to ``~sqrt(Np * eps) ~ 1e-8``,
+          so that branch enforces ``tol_s = max(rcond, sqrt(Np * eps))``. Prefer
+          :class:`FisherResult` for full ``rcond = 1e-12`` rank resolution.
+        - On the raw 2D Fisher matrix branch, strict ``diag < 0`` and exact-zero
+          off-diagonal checks on zero-diagonal rows/cols are intentional (always
+          satisfied by :func:`fisher_matrix` outputs).
+        - Not AD-safe at ``n_rows < Np`` (full-matrix SVD JVP unimplemented in
+          JAX), at repeated singular/eigenvalues, or w.r.t. ``prior_precision``
+          through ``FisherResult.whitened_jacobian`` at zero/repeated prior
+          eigenvalues (differentiate ``fisher_diagnostics(res.fisher)`` instead).
+
     Args:
         fisher: :class:`FisherResult` (preferred) or raw 2D symmetric PSD Fisher matrix.
         param_names: Optional override for parameter names.
@@ -1161,7 +1209,10 @@ def fisher_diagnostics(
         raw_s = jnp.where(raw_pos, jnp.sqrt(jnp.where(raw_pos, raw_ev_desc, 1.0)), 0.0)
 
         s_max = s_hat[0]
-        keep = (s_max > 0.0) & (s_hat > rc * s_max)
+        # Taking sqrt of eigh(F_hat) lifts ~eps eigenvalue rounding noise to
+        # ~sqrt(Np * eps) ~ 1e-8 in singular-value units; floor raw-F cutoff.
+        tol_s = max(rc, math.sqrt(n_p * float(np.finfo(np.float64).eps)))
+        keep = (s_max > 0.0) & (s_hat > tol_s * s_max)
         inv_s2 = jnp.where(keep, 1.0 / jnp.where(keep, evals_desc, 1.0), 0.0)
 
     f_hat_pinv = jnp.matmul(vt_hat.T * inv_s2[None, :], vt_hat)
