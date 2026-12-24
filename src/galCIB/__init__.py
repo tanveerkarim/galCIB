@@ -49,6 +49,7 @@ from .powerspectra import (
     two_halo_power_spectrum,
 )
 from .analysis import AnalysisModel
+from .model import HaloModel
 from .numerics import enable_x64
 from .params import ModelRegistry, ModelSpec, ParamSpec, load_config, save_config
 from .halo import (
@@ -137,6 +138,7 @@ __all__ = [
     "get_snu_model",
     "register_hod_model",
     "AnalysisModel",
+    "HaloModel",
     "enable_x64",
     "ParamSpec",
     "ModelSpec",
