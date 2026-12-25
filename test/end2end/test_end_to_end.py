@@ -1,179 +1,258 @@
-import os
+"""End-to-end pure-JAX pipeline verification tests.
+
+1. ``test_minimal_pipeline_legacy_parity``: Reproduces the legacy
+   ``test/end2end/{Wg,Wmu,cgg,cgI,cII}.txt`` reference vectors using the
+   pure-JAX stack configured with explicit legacy compatibility switches.
+2. ``test_minimal_pipeline_halomodel_canonical``: Exercises the high-level
+   ``HaloModel`` end-to-end with locked canonical defaults (Astropy ``Planck18``
+   with ``sum m_nu = 0.06 eV``, ``mass_def="200m"``, ``use_cb=True``,
+   ``hmalpha=0.7``, Mead+2021 damping, Option B cross 1-halo, and Planck color
+   corrections), verifying shapes, positivity, Cauchy-Schwarz, and finite AD.
+"""
+
+import math
+from pathlib import Path
 import warnings
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import numpy.testing as npt
 
 from galCIB import (
-    Survey,
+    CIBTracer,
     Cosmology,
-    get_hod_model,
-    SatProfile,
-    SFRModel,
-    SnuModel,
-    CIBModel,
-    PkBuilder,
-    AnalysisModel,
+    GalaxySurvey,
+    GalaxyTracer,
+    HaloModel,
+    MagnificationTracer,
+    angular_power_spectrum,
+    compute_halo_structure,
+    galaxy_windows,
+    observed_galaxy_auto_cl,
+    observed_galaxy_cib_cl,
 )
-from galCIB.utils.io import load_my_filters
+from galCIB.halo.profiles import mixed_profile
+from galCIB.numerics.config import enable_x64
+from galCIB.physics.cib.sed import load_planck_bandpasses
 
+enable_x64()
 
-def _run_e2e_with_cosmology(cosmo, zs, pz, cib_filters, ells):
-    example_survey = Survey(
-        z=zs,
-        pz=pz,
-        mag_alpha=2.225,
-        cib_filters=cib_filters,
-        ells=ells,
-        nside=1024,
-        name="Example",
-    )
-    example_survey.compute_windows(cosmo)
-
-    elg_hod_model = get_hod_model("DESI-ELG", cosmo)
-    theta_prof_init = np.array([0.3, 6.14, 1])  # fexp, tau, LambdaNFW
-    elg_sat_profile = SatProfile(cosmo, theta_prof_init, profile_type="mixed")
-
-    hod_IR = get_hod_model("Zheng05", cosmo)
-    sfr_model = SFRModel(name="M21", hod=hod_IR, fsub=0.134)
-    snu_model_Y23 = SnuModel(name="Y23", cosmo=cosmo, survey=example_survey)
-    cib_Y23 = CIBModel(sfr_model=sfr_model, snu_model=snu_model_Y23, hod_IR=hod_IR)
-
-    pk_survey = PkBuilder(
-        hod_model=elg_hod_model,
-        cib_model=cib_Y23,
-        gal_prof_model=elg_sat_profile,
-        cib_prof_model=elg_sat_profile,
-    )
-    analysis = AnalysisModel(survey=example_survey, pk3d=pk_survey)
-
-    theta_cen = np.array([5.29784602, 11.79855648, 0.59689872, 0.1])
-    theta_sat = np.array([0.72366462, 10**11.77445494, 10**13.0, -0.19832352])
-    theta_prof = np.array([0.31701458, 5.21965594, 0.08534324])
-    theta_sfr_Y23 = np.array([1, 11.78, 2.47, 0.45, 1.93])
-    theta_snu_Y23 = np.array([5e-14, 1.98, 21.13, 0.21, 1.7])
-    theta_IR_Y23 = np.array([11.47, 0.4])
-
-    cgg, cgI, cII = analysis.update_cl(
-        theta_cen=theta_cen,
-        theta_sat=theta_sat,
-        theta_gal_prof=theta_prof,
-        theta_cib_prof=theta_prof,
-        theta_sfr=theta_sfr_Y23,
-        theta_snu=theta_snu_Y23,
-        theta_IR_hod=theta_IR_Y23,
-        theta_sn_gI=np.zeros(3),
-        theta_sn_II=np.zeros(6),
-        hmalpha=1,
-    )
-    return example_survey.Wg, example_survey.Wmu, cgg, cgI, cII
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DATA_DIR = _REPO_ROOT / "data" / "minimal"
+_FILTER_DIR = _DATA_DIR / "filters"
+_DNDZ_PATH = _DATA_DIR / "gal" / "dndz_extended.p"
+_E2E_DIR = _REPO_ROOT / "test" / "end2end"
+_NU_OBS = (353.0, 545.0, 857.0)
 
 
 def _load_e2e_inputs():
-    data_dir = os.path.join(".", "data", "minimal")
-    filters_dir = os.path.join(data_dir, "filters")
-    dndz_file_path = os.path.join(data_dir, "gal", "dndz_extended.p")
-    test_data_dir = os.path.join(".", "test", "end2end")
-
-    dndz_file = np.load(dndz_file_path, allow_pickle=True)
+    dndz_file = np.load(_DNDZ_PATH, allow_pickle=True)
     zs = dndz_file["zrange"]
     pz = dndz_file["dndz"].mean(axis=0)
-    zs = np.concatenate((zs, np.arange(2.85, 10.05, 0.1)[2:]))
-    pz = np.concatenate((pz, np.arange(2.85, 10.05, 0.1)[2:] * 0))
-
-    nu_obs = [353, 545, 857]
-    cib_filters = load_my_filters(filters_dir + "/", nu_obs=nu_obs)
-    ells = np.arange(100, 2000)
+    tail = np.arange(2.85, 10.05, 0.1)[2:]
+    zs = np.concatenate((zs, tail)).astype(np.float64)
+    pz = np.concatenate((pz, np.zeros_like(tail))).astype(np.float64)
+    bp = load_planck_bandpasses(_FILTER_DIR, nu_obs=_NU_OBS)
+    ells = np.arange(100, 2000, dtype=np.float64)
     ks = np.logspace(-3, 1, 500)
-    Mh = np.logspace(7, 15, 100)
-    return zs, pz, cib_filters, ells, ks, Mh, test_data_dir
+    mh = np.logspace(7, 15, 100)
+    return zs, pz, bp, ells, ks, mh
 
 
-def test_minimal_pipeline():
-    """End-to-end legacy regression using direct CAMB massless planck18 preset.
+def test_minimal_pipeline_legacy_parity():
+    """Pure-JAX pipeline in legacy compatibility mode matches test/end2end/*.txt.
 
-    Accounts for the known transfer-function difference between consistent CAMB
-    Tinker+2008 HMF and the legacy Colossus reference (which silently used the
-    Eisenstein-Hu 1998 transfer function inside HMF while using CAMB for P(k)):
+    Preserves the documented CAMB-vs-EH98 HMF transfer-function tolerances:
     - Wg, Wmu agree to < 1e-7
-    - cgg agrees to < 0.2% (nbar_g normalization cancels HMF amplitude shift)
-    - cgI shifts by +0.55% to +0.85% (1 power of CIB HMF integral)
-    - cII shifts by +2.0% to +4.1% (2 powers of high-z CIB HMF integral,
-      ordered 353 > 545 > 857 GHz by mean redshift)
+    - cgg agrees to < 0.2%
+    - cgI agrees to < 1.0% (and lies in [1.004, 1.010])
+    - cII agrees to < 4.5% (ordered 353 > 545 > 857 GHz by mean redshift)
     """
-    zs, pz, cib_filters, ells, ks, Mh, test_data_dir = _load_e2e_inputs()
-    cosmo = Cosmology(zs, ks, Mh, preset="planck18_massless", use_little_h=False)
-    Wg, Wmu, cgg, cgI, cII = _run_e2e_with_cosmology(cosmo, zs, pz, cib_filters, ells)
+    zs, pz, bp, ells, ks, mh = _load_e2e_inputs()
+    cosmo = Cosmology(zs, ks, mh, preset="planck18_massless", use_little_h=False)
+    grid = cosmo.to_jax_grid()
+    ell_j = jnp.asarray(ells, dtype=jnp.float64)
 
-    expected_Wg = np.loadtxt(os.path.join(test_data_dir, "Wg.txt"))
-    expected_Wmu = np.loadtxt(os.path.join(test_data_dir, "Wmu.txt"))
-    npt.assert_allclose(Wg, expected_Wg, rtol=1e-7, atol=0)
-    npt.assert_allclose(Wmu, expected_Wmu, rtol=1e-7, atol=0)
+    surv = GalaxySurvey.from_grid(
+        grid, pz=pz, mag_alpha=2.225, normalize=False, name="Example"
+    )
+    wins = galaxy_windows(grid, surv, normalize=False)
+    expected_Wg = np.loadtxt(_E2E_DIR / "Wg.txt")
+    expected_Wmu = np.loadtxt(_E2E_DIR / "Wmu.txt")
+    npt.assert_allclose(np.asarray(wins.Wg), expected_Wg, rtol=1e-7, atol=0.0)
+    npt.assert_allclose(np.asarray(wins.Wmu), expected_Wmu, rtol=1e-7, atol=0.0)
+
+    prof_p = {"f_exp": 0.31701458, "tau_exp": 5.21965594, "lambda_NFW": 0.08534324}
+    hod_p = {
+        "gamma": 5.29784602,
+        "log10Mc": 11.79855648,
+        "sigmaM": 0.59689872,
+        "Ac": 0.1,
+        "As": 0.72366462,
+        "log10M0": 11.77445494,
+        "log10M1": 13.0,
+        "alpha_sat": -0.19832352,
+    }
+    sfr_p = {
+        "eta_max": 1.0,
+        "log10Mpeak": 11.78,
+        "sigmaM0": 2.47,
+        "tau": 0.45,
+        "zc": 1.93,
+        "mup_Mpeak": 0.0,
+    }
+    sed_p = {
+        "log10L0": math.log10(5e-14),
+        "beta_dust": 1.98,
+        "T0": 21.13,
+        "alpha_dust": 0.21,
+        "gamma_dust": 1.7,
+    }
+    ncen_ir_p = {"log10Mmin": 11.47, "sigma_lnM": 0.4, "mup_Mmin": 0.0}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        st = compute_halo_structure(
+            grid,
+            delta_h=200.0,
+            delta_wrt="mean",
+            halo_convention="legacy_dopplercib",
+            use_cb=False,
+        )
+        u_mix = mixed_profile(grid, st, prof_p)
+        gal = GalaxyTracer.from_model(
+            grid,
+            st,
+            surv,
+            hod="DESI-ELG",
+            hod_params=hod_p,
+            profile=u_mix,
+            strict_conformity=False,
+            allow_negative_alpha=True,
+        )
+        cib = CIBTracer.from_model(
+            grid,
+            st,
+            bp,
+            sfr_model="M21",
+            sfr_params=sfr_p,
+            sed_model="Y23",
+            sed_params=sed_p,
+            ncen_ir="Zheng05",
+            ncen_ir_params=ncen_ir_p,
+            profile=u_mix,
+            color_correction="planck",
+            emissivity_kwargs={
+                "evolve_z": True,
+                "Nm_sub": 98,
+                "use_cb": False,
+                "use_exact_Ez": False,
+            },
+        )
+
+    mu_lin = MagnificationTracer.from_survey(
+        grid, surv, matter_model="halofit", pk_nl=grid.pk_grid
+    )
+    kw = dict(
+        ell=ell_j,
+        limber_offset=0.5,
+        interp_mode="lin_k",
+        oob_policy="clamp",
+    )
+    cgg = np.asarray(
+        observed_galaxy_auto_cl(
+            grid,
+            gal,
+            mag_tracer=mu_lin,
+            structure=st,
+            hmalpha=1.0,
+            one_halo_damping=False,
+            **kw,
+        ).cl_tot
+    )
+    cgI = np.asarray(
+        observed_galaxy_cib_cl(
+            grid,
+            gal,
+            cib,
+            mag_tracer=mu_lin,
+            structure=st,
+            hmalpha=1.0,
+            one_halo_damping=False,
+            include_cross_cen_cen=True,
+            **kw,
+        ).cl_tot
+    )
+
+    cl_II = angular_power_spectrum(
+        grid, cib, structure=st, hmalpha=1.0, one_halo_damping=False, **kw
+    )
+    iu, ju = np.triu_indices(3)
+    cII = np.asarray(cl_II.cl_tot)[iu, ju]
 
     assert cgg.shape == (1900,)
     assert cgI.shape == (3, 1900)
     assert cII.shape == (6, 1900)
 
-    expected_cgg = np.loadtxt(os.path.join(test_data_dir, "cgg.txt"))
-    expected_cgI = np.loadtxt(os.path.join(test_data_dir, "cgI.txt"))
-    expected_cII = np.loadtxt(os.path.join(test_data_dir, "cII.txt"))
+    expected_cgg = np.loadtxt(_E2E_DIR / "cgg.txt")
+    expected_cgI = np.loadtxt(_E2E_DIR / "cgI.txt")
+    expected_cII = np.loadtxt(_E2E_DIR / "cII.txt")
 
     npt.assert_allclose(cgg, expected_cgg, rtol=2e-3)
     npt.assert_allclose(cgI, expected_cgI, rtol=1e-2)
     npt.assert_allclose(cII, expected_cII, rtol=4.5e-2)
 
-    # Verify expected physical sign and flatness of CAMB-vs-EH98 HMF shift
     r_cgI = cgI / expected_cgI
     assert np.all((r_cgI > 1.004) & (r_cgI < 1.010))
-    # Frequency ordering in cII auto (indices 0=353x353, 3=545x545, 5=857x857):
-    # higher-z 353 GHz sees larger CAMB-vs-EH98 HMF enhancement than 857 GHz.
     r_cII_med = np.median(cII / expected_cII, axis=1)
     assert r_cII_med[0] > r_cII_med[3] > r_cII_med[5] > 1.015
 
 
-def test_minimal_pipeline_massive_neutrinos_vs_legacy():
-    """Verify default Astropy Planck18 (sum m_nu = 0.06 eV) end-to-end shifts vs. legacy.
-
-    Note on Phase-1 legacy pipeline scope: ``Cosmology.hmf_grid`` uses the
-    Castorina+2014 CDM+baryon prescription (``P_cb + rho_cb,0``), whereas the
-    untouched legacy NumPy ``SatProfile`` and ``PkBuilder`` exercised here
-    still read total-matter ``pk_grid`` (``P_mm``) and ``mean_density0``
-    (``rho_m,0``). Consistent pure-JAX 2-halo ``b_cb^2 * P_cb`` pairing is
-    enforced via ``HaloStructure.use_cb`` in the upcoming Milestone 4
-    ``galCIB.pk`` subpackage.
-
-    Quantifies and bounds the expected shifts under this Phase-1 pipeline:
-    - Wg, Wmu within 2e-4 of massless Planck18
-    - cgg boosted at large scales (ell=100 > ell=1000) by ~+0.9-1.1%
-    - cgI shifted by +0.4% to +1.9% vs. legacy
-    - cII shifted by +2.8% to +7.5% vs. legacy (ordered 353 > 545 > 857 GHz)
-    """
-    zs, pz, cib_filters, ells, ks, Mh, test_data_dir = _load_e2e_inputs()
+def test_minimal_pipeline_halomodel_canonical():
+    """Canonical pure-JAX HaloModel end-to-end check on Planck18 (sum m_nu=0.06 eV)."""
+    zs, pz, bp, _, ks, mh = _load_e2e_inputs()
+    # Compact ell grid for fast end-to-end forward + AD verification on login node.
+    ells = jnp.array([100.0, 300.0, 800.0, 1500.0, 2000.0], dtype=jnp.float64)
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        cosmo_mnu = Cosmology(zs, ks, Mh, use_little_h=False)
-    Wg, Wmu, cgg, cgI, cII = _run_e2e_with_cosmology(
-        cosmo_mnu, zs, pz, cib_filters, ells
-    )
+        warnings.simplefilter("ignore", UserWarning)
+        cosmo_mnu = Cosmology(zs, ks, mh, use_little_h=False)
+        grid = cosmo_mnu.to_jax_grid()
+        surv = GalaxySurvey.from_grid(grid, pz=pz, mag_alpha=2.225, normalize=False, name="elg")
+        hm = HaloModel(
+            grid,
+            ells,
+            galaxy_surveys=surv,
+            cib_sed_provider=bp,
+            cib_sfr="M21",
+            cib_sed="Y23",
+            cib_ncen_ir="Zheng05",
+            color_correction="planck",
+            hod="DESI-ELG",
+            gal_profile="mixed",
+            cib_profile="mixed",
+            allow_negative_alpha=True,
+        )
+        assert hm.mass_def == "200m"
+        assert hm.halo_convention == "canonical"
+        assert hm.use_cb is True
+        out = hm.predict()
 
-    expected_Wg = np.loadtxt(os.path.join(test_data_dir, "Wg.txt"))
-    expected_Wmu = np.loadtxt(os.path.join(test_data_dir, "Wmu.txt"))
-    expected_cgg = np.loadtxt(os.path.join(test_data_dir, "cgg.txt"))
-    expected_cgI = np.loadtxt(os.path.join(test_data_dir, "cgI.txt"))
-    expected_cII = np.loadtxt(os.path.join(test_data_dir, "cII.txt"))
+    gg = out[("elg", "elg")].cl_tot
+    gi = out[("elg", "cib")].cl_tot
+    ii = out[("cib", "cib")].cl_tot
+    assert gg.shape == (5,) and gi.shape == (3, 5) and ii.shape == (3, 3, 5)
+    assert bool(jnp.all(jnp.isfinite(gg)) & jnp.all(gg > 0.0))
+    assert bool(jnp.all(jnp.isfinite(gi)))
+    assert bool(jnp.all(jnp.isfinite(ii)))
+    for i in range(3):
+        assert bool(jnp.all(ii[i, i] > 0.0))
+        assert bool(jnp.all(gi[i] ** 2 <= gg * ii[i, i] * (1.0 + 1e-12)))
 
-    npt.assert_allclose(Wg, expected_Wg, rtol=2e-4, atol=0)
-    npt.assert_allclose(Wmu, expected_Wmu, rtol=2e-4, atol=0)
-
-    r_cgg = cgg / expected_cgg
-    assert np.all((r_cgg > 1.000) & (r_cgg < 1.015))
-    # Fixed sigma_8 boosts large scales (k < k_fs, low ell) relative to small scales
-    assert r_cgg[0] > r_cgg[900] + 0.005
-
-    r_cgI = cgI / expected_cgI
-    assert np.all((r_cgI > 1.004) & (r_cgI < 1.020))
-
-    r_cII = cII / expected_cII
-    assert np.all((r_cII > 1.025) & (r_cII < 1.080))
-    r_cII_med = np.median(r_cII, axis=1)
-    assert r_cII_med[0] > r_cII_med[3] > r_cII_med[5] > 1.028
+    p0 = hm.defaults()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        g_mpeak = jax.grad(
+            lambda x: jnp.sum(jnp.log(hm.predict({**p0, "cib.log10Mpeak": x})[("elg", "cib")].cl_tot ** 2))
+        )(jnp.float64(p0["cib.log10Mpeak"]))
+    assert bool(jnp.isfinite(g_mpeak)) and float(g_mpeak) != 0.0

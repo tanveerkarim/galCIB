@@ -14,12 +14,10 @@ import contextlib, functools, math, pickle, warnings  # noqa: E401
 from pathlib import Path
 import jax, jax.numpy as jnp, numpy as np, numpy.testing as npt, pytest  # noqa: E401
 from scipy.integrate import quad as _squad
-from scipy.special import erfc as _erfc
+from scipy.special import erf as _erf, erfc as _erfc
 
 from galCIB.cosmology import Cosmology
 from galCIB.cosmology.grid import CosmologyGrid
-from galCIB.galaxy import get_hod_model
-from galCIB.galaxy.default_models import Ncen_GHOD as _lgh, Ncen_mHMQ as _lmh, Ncen_Z05 as _lzc, Nsat_ELG as _lse, Nsat_Z05 as _lsz
 from galCIB.halo import HaloStructure, compute_halo_structure, nfw_profile
 from galCIB.numerics import enable_x64, simpson_integrate, simpson_weights
 from galCIB.physics.galaxy import (
@@ -126,7 +124,7 @@ def test_central_hod_analytic_identities_and_deep_tail():  # 1. Central HOD iden
     xt = np.array([-22.0, -15.0, -10.0, -7.0, -3.0, 0.0, 3.0, 10.0])
     lmt, jxt = lmm + xt * sln / _LN10, _arr(_nz_s_j(lmm + xt * sln / _LN10, lmm, sln))
     _AC(jxt, 0.5 * _erfc(-_LN10 * (lmt - lmm) / sln), rtol=5e-13), _AC(jxt, 0.5 * _erfc(-xt), rtol=1e-12)
-    assert float(_nz_s_j(-50.0, lmm, sln)) == 0.0 and float(_nz_s_j(50.0, lmm, sln)) == 1.0 and np.all(_lzc(10.0**lmt, (lmm, sln))[xt <= -7.0, 0] == 0.0) and np.all(jxt[xt <= -7.0] > 0.0)
+    assert float(_nz_s_j(-50.0, lmm, sln)) == 0.0 and float(_nz_s_j(50.0, lmm, sln)) == 1.0 and np.all(0.5 * (1.0 + _erf(xt))[xt <= -7.0] == 0.0) and np.all(jxt[xt <= -7.0] > 0.0)
 def test_nsat_cutoff_power_law_degeneracy_and_domain_guards(analytic_gs):  # 2. nsat cutoff & guards
     """Exact cutoff M<=M0==0, power law, M1' degeneracy, domain ValueErrors & As=0 zero-sat limit."""
     (g, st), lm0, lm1, As = analytic_gs, 11.3716, 13.1716, 0.41
@@ -202,31 +200,27 @@ def test_conformity_pair_moments_monte_carlo_and_zero_ncen():  # 4. MC pair mome
     for cf, exp in ((True, [0.0, 3.5 + 3.5**2, 0.0]), (False, [3.5**2, 3.5, 7.0])):
         v, (gnc, gmu) = jax.value_and_grad(lambda nc, mu: jnp.sum((lambda o: o.cen_sat_pairs + o.sat_sat_pairs)(HODOccupation(jnp.array([[nc]], _F), jnp.array([[nc * mu if cf else mu]], _F), jnp.array([[mu]], _F), strict_conformity=cf))), argnums=(0, 1))(_F(0.0), _F(3.5))
         assert all(np.isfinite(float(x)) for x in (v, gnc, gmu)) and np.allclose([float(v), float(gnc), float(gmu)], exp, rtol=1e-15, atol=0.0)
-def test_legacy_numpy_parity_bug_fixes_and_allow_neg_alpha(camb_cosmo_mnu, camb_struct_pair, joint_gs_z6):  # 5. Legacy parity & P3
-    """Legacy parity across all kernels/HODModel, Nsat_Z05 bug fixes & P3 allow_negative_alpha."""
-    (g, _), (gj, stj) = camb_struct_pair[0], joint_gs_z6
+def test_legacy_numpy_parity_bug_fixes_and_allow_neg_alpha(camb_struct_pair, joint_gs_z6, legacy_parity_vectors):  # 5. Legacy parity & P3
+    """Pinned legacy parity across all kernels/HODModel, Nsat_Z05 bug fixes & P3 allow_negative_alpha."""
+    (g, _), (gj, stj), lv = camb_struct_pair[0], joint_gs_z6, legacy_parity_vectors
     lm, lmz, lm_s = np.linspace(10.5, 14.5, 81), np.linspace(10.9, 14.5, 73), np.concatenate([np.linspace(10.0, 11.3616, 15), [11.3716], np.linspace(11.3816, 15.5, 45)])
-    _AC(_arr(_ng_j(lm, 12.0616, 0.11, 0.08)), _lgh(lm, (12.0616, 0.11, 0.08)), rtol=1e-14, atol=1e-16), _AC(_arr(_nz_s_j(lmz, 11.47, 0.40)), _lzc(10.0**lmz, (11.47, 0.40))[:, 0], rtol=1e-13, atol=1e-16)
-    for gam in (-2.0, 0.0, 5.47):
+    _AC(_arr(_ng_j(lm, 12.0616, 0.11, 0.08)), lv["m2b_ghod"], rtol=1e-14, atol=1e-16), _AC(_arr(_nz_s_j(lmz, 11.47, 0.40)), lv["m2b_z05_ncen"], rtol=1e-13, atol=1e-16)
+    for gam, key in ((-2.0, "m2b_mhmq_gam_m2"), (0.0, "m2b_mhmq_gam_0"), (5.47, "m2b_mhmq_gam_5p47")):
         ok = gam * (lm - 11.8116) / (math.sqrt(2.0) * 0.30) > -3.5
-        _AC(_arr(_nm_j(lm, gam, 11.8116, 0.30, 0.051))[ok], _lmh(lm[ok], (gam, 11.8116, 0.30, 0.051)), rtol=1e-13, atol=1e-16)
-    assert all(np.allclose(_arr(_nse_j(lm_s, 0.41, 11.3716, 13.1716, a)), _lse(10.0**lm_s, (0.41, 10.0**11.3716, 10.0**13.1716, a)), rtol=1e-13, atol=1e-15) for a in (0.0, 0.59, 0.81, 1.0, 1.25, 1.5))
+        _AC(_arr(_nm_j(lm, gam, 11.8116, 0.30, 0.051))[ok], lv[key][ok], rtol=1e-13, atol=1e-16)
+    assert all(np.allclose(_arr(_nse_j(lm_s, 0.41, 11.3716, 13.1716, a)), lv[f"m2b_nsat_elg_{tag}"], rtol=1e-13, atol=1e-15) for a, tag in ((0.0, "a0"), (0.59, "a059"), (0.81, "a081"), (1.0, "a1"), (1.25, "a125"), (1.5, "a15")))
     za, lm_b = np.array([0.0, 0.5, 1.0, 1.5]), np.array([10.5, 11.0, 11.49, 11.50, 11.55, 12.2, 13.5, 14.8])
     nc_b = _arr(_nz_j(lm_b[:, None], 11.47, 0.40, za[None], 0.0))
-    with warnings.catch_warnings(record=True) as ws:
-        warnings.simplefilter("always")
-        leg_z = _lsz(10.0**lm_b, (10.0**11.50, 12.80, 0.45, 0.85), z_over_1plusz=za / (1.0 + za), ncen=nc_b)
-    jx_z = _arr(_nsz_j(lm_b[:, None], 11.50, 12.80, 0.85, nc_b, za[None], 0.45))
-    assert any(issubclass(w.category, RuntimeWarning) for w in ws) and np.all(np.isnan(leg_z[lm_b < 11.50])) and np.all(np.isfinite(jx_z))
-    _AE(_lsz(np.array([10.0**11.50]), (10.0**11.50, 12.80, 0.45, 0.0), z_over_1plusz=za / (1.0 + za), ncen=1.0), 1.0), _AE(jx_z[lm_b <= 11.50], 0.0), _AC(jx_z[lm_b > 11.50], leg_z[lm_b > 11.50], rtol=1e-13, atol=1e-15), _AE(_arr(_nsz_j(jnp.array([11.50])[:, None], 11.50, 12.80, 0.0, 1.0, za[None], 0.45)), 0.0)
-    pe, hl = {"gamma": 5.47, "log10Mc": 11.8116, "sigmaM": 0.30, "Ac": 0.1, "As": 0.41, "log10M0": 11.3716, "log10M1": 13.1716, "alpha_sat": 0.59}, get_hod_model("DESI-ELG", camb_cosmo_mnu)
-    ncl, nsl = hl.ncen((pe["gamma"], pe["log10Mc"], pe["sigmaM"], pe["Ac"])), hl.nsat((pe["As"], 10.0**pe["log10M0"], 10.0**pe["log10M1"], pe["alpha_sat"]))
+    leg_z, jx_z = lv["m2b_nsat_z05"], _arr(_nsz_j(lm_b[:, None], 11.50, 12.80, 0.85, nc_b, za[None], 0.45))
+    assert np.all(np.isnan(leg_z[lm_b < 11.50])) and np.all(np.isfinite(jx_z))
+    _AE(lv["m2b_nsat_z05_edge"], 1.0), _AE(jx_z[lm_b <= 11.50], 0.0), _AC(jx_z[lm_b > 11.50], leg_z[lm_b > 11.50], rtol=1e-13, atol=1e-15), _AE(_arr(_nsz_j(jnp.array([11.50])[:, None], 11.50, 12.80, 0.0, 1.0, za[None], 0.45)), 0.0)
+    pe, ncl, nsl = {"gamma": 5.47, "log10Mc": 11.8116, "sigmaM": 0.30, "Ac": 0.1, "As": 0.41, "log10M0": 11.3716, "log10M1": 13.1716, "alpha_sat": 0.59}, lv["m2b_elg_hod_ncen"], lv["m2b_elg_hod_nsat"]
     with _quiet():
         oj, ok_m = _eval_j("DESI-ELG", g, pe, strict_conformity=False), pe["gamma"] * (_arr(g.log10Mh) - pe["log10Mc"]) / (math.sqrt(2.0) * pe["sigmaM"]) > -3.5
         ojn = _norm_j(g, oj, dndz_per_deg2=dndz_per_deg2_from_nbar(g, simpson_integrate(g.hmf_grid * (_jarr(ncl)[:, None] + _jarr(nsl)[:, None]), g.w_log10Mh, axis=0)))
     assert all(np.allclose(_arr(o.ncen)[ok_m, 0], ncl[ok_m], rtol=1e-13, atol=1e-16) and np.allclose(_arr(o.nsat)[:, 0], nsl, rtol=1e-13, atol=1e-15) for o in (oj, ojn))
     with pytest.warns(UserWarning, match="allow_negative_alpha"):
-        _AC(_arr(nsat_elg(lm_s, 0.2091, 11.3716, 13.1716, -0.19832352, allow_negative_alpha=True)), _lse(10.0**lm_s, (0.2091, 10.0**11.3716, 10.0**13.1716, -0.19832352)), rtol=1e-13, atol=1e-15)
+        _AC(_arr(nsat_elg(lm_s, 0.2091, 11.3716, 13.1716, -0.19832352, allow_negative_alpha=True)), lv["m2b_nsat_elg_aneg"], rtol=1e-13, atol=1e-15)
     with pytest.warns(UserWarning, match="allow_negative_alpha"), pytest.raises(ValueError, match="-1.0"):
         nsat_elg(12.5, 0.41, 11.37, 13.17, -1.0, allow_negative_alpha=True)
     # Table 2 GHOD (alpha=-0.31) on 0.05 dex grid at exact z=1.1 (avoids 0.1 dex singularity spike)

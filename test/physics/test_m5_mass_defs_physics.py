@@ -34,7 +34,6 @@ from galCIB.halo import (
 )
 from galCIB.halo.mass_defs import _mass_def_delta_crit, parse_mass_def
 from galCIB.numerics import enable_x64
-from galCIB.satprofile.profile import SatProfile
 from galCIB.tracers.surveys import GalaxySurvey
 
 enable_x64()
@@ -401,7 +400,7 @@ def test_harmonized_compute_halo_structure(camb_grid_mnu, massless_4z_grid):
         npt.assert_allclose(gad, gfd, rtol=1e-7, atol=0.0, err_msg=f"Phase-2 grad {md}")
 
 # 10. HaloModel(mass_def=...) forward/grad & legacy_dopplercib SatProfile parity
-def test_halo_model_mass_def_and_legacy_parity(camb_cosmo_mnu, camb_grid_mnu, planck_bandpasses_512):
+def test_halo_model_mass_def_and_legacy_parity(camb_grid_mnu, planck_bandpasses_512, legacy_parity_vectors):
     g, survey, preds = camb_grid_mnu, _make_survey(camb_grid_mnu), {}
     for md in _DEFS:
         with warnings.catch_warnings():
@@ -437,13 +436,13 @@ def test_halo_model_mass_def_and_legacy_parity(camb_cosmo_mnu, camb_grid_mnu, pl
         assert np.isfinite(gad)
         npt.assert_allclose(gad, gfd, rtol=1e-5, atol=1e-8, err_msg=f"HaloModel grad {key}")
 
-    for dh in (200, 500):
-        sat = SatProfile(camb_cosmo_mnu, profile_type="nfw", delta_h=dh)
+    lv = legacy_parity_vectors
+    for dh, pfx in ((200, "m2_mnu"), (500, "m2_mnu500")):
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", category=UserWarning, message=r".*legacy_dopplercib.*")
             st_leg = compute_halo_structure(g, mass_def=f"{dh}m", halo_convention="legacy_dopplercib", use_cb=False)
         assert st_leg.halo_convention == "legacy_dopplercib" and st_leg.mass_def == f"{dh}m"
-        npt.assert_allclose(np.asarray(st_leg.r_delta), sat.r200, rtol=1e-8, atol=0.0)
-        npt.assert_allclose(np.asarray(st_leg.c), sat.c, rtol=1e-9, atol=0.0)
-        npt.assert_allclose(np.asarray(st_leg.r_s), sat.rs, rtol=1e-8, atol=0.0)
-        npt.assert_allclose(np.asarray(st_leg.b_h), sat.bnu, rtol=1e-9, atol=0.0)
+        npt.assert_allclose(np.asarray(st_leg.r_delta), lv[f"{pfx}_r200"], rtol=1e-8, atol=0.0)
+        npt.assert_allclose(np.asarray(st_leg.c), lv[f"{pfx}_c"], rtol=1e-9, atol=0.0)
+        npt.assert_allclose(np.asarray(st_leg.r_s), lv[f"{pfx}_rs"], rtol=1e-8, atol=0.0)
+        npt.assert_allclose(np.asarray(st_leg.b_h), lv[f"{pfx}_bnu"], rtol=1e-9, atol=0.0)

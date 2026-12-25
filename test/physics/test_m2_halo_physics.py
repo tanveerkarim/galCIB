@@ -26,9 +26,6 @@ from galCIB.halo import (
 )
 from galCIB.halo.profiles import _nfw_mass_norm
 from galCIB.numerics import enable_x64
-from galCIB.satprofile.default_models import _compute_exp as leg_exp, compute_nfw_exp_mixed as leg_mix, compute_unfw as leg_unfw
-from galCIB.satprofile.profile import SatProfile
-from galCIB.satprofile.utils import _compute_mass_to_radius as leg_rlag, _nu_delta as leg_nu, _sigma as leg_sig
 
 enable_x64()
 _EP = {"f_exp": 0.31701458, "tau_exp": 5.21965594, "lambda_NFW": 0.08534324}
@@ -104,36 +101,37 @@ def _mid_cont(ji, jo, dx: float, rt, at) -> None:
         _AC(ji[2] + (ji[3] * dx if len(ji) > 3 else 0.0), jo[2] - (jo[3] * dx if len(jo) > 3 else 0.0), rtol=rt[2], atol=at[2])
 
 # 1. Legacy NumPy SatProfile parity (mnu, massless, delta_h=200 & 500)
-def test_legacy_satprofile_parity_and_delta_h_500(camb_cosmo_mnu, camb_grid_mnu, camb_cosmo_massless, camb_grid_massless):
-    """Exact parity vs. legacy SatProfile (200m mnu/massless, 500m & direct/registry kernels)."""
+def test_legacy_satprofile_parity_and_delta_h_500(camb_cosmo_mnu, camb_grid_mnu, camb_cosmo_massless, camb_grid_massless, legacy_parity_vectors):
+    """Exact parity vs. pinned legacy SatProfile (200m mnu/massless, 500m & direct/registry kernels)."""
+    lv = legacy_parity_vectors
+    sl = np.ix_(lv["m2_k_idx"], lv["m2_m_idx"], lv["m2_z_idx"])
     for lbl, cosmo, grid in (("mnu", camb_cosmo_mnu, camb_grid_mnu), ("massless", camb_cosmo_massless, camb_grid_massless)):
-        sn, sm = SatProfile(cosmo, profile_type="nfw", delta_h=200), SatProfile(cosmo, theta=_ETH, profile_type="mixed", delta_h=200)
         with pytest.warns(UserWarning, match="legacy_dopplercib"):
             st = compute_halo_structure(grid, delta_h=200.0, delta_wrt="mean", use_mean_concentration=False, halo_convention="legacy_dopplercib", use_cb=False)
-        rl_j, rl_r, k3, cr, rsr = np.asarray(lagrangian_radius(grid, use_cb=False)), leg_rlag(cosmo), jnp.asarray(cosmo.k)[:, None, None], jnp.asarray(sn.c), jnp.asarray(sn.rs)
-        sr_j, sr_r, nr_j, nr_r = np.asarray(_sig_j(st.r_delta, grid, use_cb=False)), leg_sig(sn.r200, cosmo), np.asarray(_nu_j(grid, radius=st.r_delta, use_cb=False)), leg_nu(sn.r200, cosmo)
+        rl_j, rl_r, k3 = np.asarray(lagrangian_radius(grid, use_cb=False)), lv[f"m2_{lbl}_rlag"], jnp.asarray(cosmo.k)[:, None, None]
+        r200_r, cr, rsr = lv[f"m2_{lbl}_r200"], jnp.asarray(lv[f"m2_{lbl}_c"]), jnp.asarray(lv[f"m2_{lbl}_rs"])
+        sr_j, sr_r, nr_j, nr_r = np.asarray(_sig_j(st.r_delta, grid, use_cb=False)), lv[f"m2_{lbl}_sig_r"], np.asarray(_nu_j(grid, radius=st.r_delta, use_cb=False)), lv[f"m2_{lbl}_nu_r"]
         assert st.halo_convention == "legacy_dopplercib"
         for nm, got, ref, rt in (
-            ("rlag", rl_j, rl_r, 1e-14), ("r_delta", st.r_delta, sn.r200, 1e-14), ("r_phys", r_delta(grid, 200.0, comoving_radius=False), sn.r200, 1e-14),
-            ("sig_l", _sig_j(jnp.asarray(rl_j), grid, use_cb=False), leg_sig(rl_r, cosmo), 1e-10), ("sig_r", sr_j, sr_r, 1e-10), ("sig_r_hi", sr_j[20:], sr_r[20:], 1e-11),
-            ("nu", st.nu, sn.nu, 1e-11), ("nu_r", nr_j, nr_r, 1e-10), ("nu_r_hi", nr_j[20:], nr_r[20:], 1e-11),
-            ("b_h", st.b_h, sn.bnu, 1e-11), ("c", st.c, sn.c, 1e-9), ("r_s", st.r_s, sn.rs, 1e-9),
+            ("rlag", rl_j, rl_r, 1e-14), ("r_delta", st.r_delta, r200_r, 1e-14), ("r_phys", r_delta(grid, 200.0, comoving_radius=False), r200_r, 1e-14),
+            ("sig_l", _sig_j(jnp.asarray(rl_j), grid, use_cb=False), lv[f"m2_{lbl}_sig_l"], 1e-10), ("sig_r", sr_j, sr_r, 1e-10), ("sig_r_hi", sr_j[20:], sr_r[20:], 1e-11),
+            ("nu", st.nu, lv[f"m2_{lbl}_nu"], 1e-11), ("nu_r", nr_j, nr_r, 1e-10), ("nu_r_hi", nr_j[20:], nr_r[20:], 1e-11),
+            ("b_h", st.b_h, lv[f"m2_{lbl}_bnu"], 1e-11), ("c", st.c, lv[f"m2_{lbl}_c"], 1e-9), ("r_s", st.r_s, lv[f"m2_{lbl}_rs"], 1e-9),
         ):
             _AC(np.asarray(got), ref, rtol=rt, atol=0.0, err_msg=f"{lbl}:{nm}")
-        um = _umix_j(k3, cr, rsr, _EP["f_exp"], _EP["tau_exp"], _EP["lambda_NFW"], tc="legacy_fixed_c", ec="legacy_density3d")
+        um = np.asarray(_umix_j(k3, cr, rsr, _EP["f_exp"], _EP["tau_exp"], _EP["lambda_NFW"], tc="legacy_fixed_c", ec="legacy_density3d"))
         for nm, got, ref, rt, at in (
-            ("unfw", _unfw_j(k3, cr, rsr, 1.0, truncation_convention="legacy_fixed_c"), sn.u, 1e-13, 1e-14),
-            ("unfw_l", _unfw_j(k3, cr, rsr, _EP["lambda_NFW"], truncation_convention="legacy_fixed_c"), leg_unfw(cosmo.k_grid, sn.c, sn.rs, lambda_NFW=_EP["lambda_NFW"]), 1e-13, 1e-14),
-            ("uexp", _uexp_j(k3, rsr, _EP["tau_exp"], exp_convention="legacy_density3d"), leg_exp(cosmo.k_grid, sn.rs, _EP["tau_exp"]), 1e-14, 1e-15),
-            ("umix", um, leg_mix(cosmo.k_grid, sn.c, sn.rs, _ETH), 1e-12, 1e-14), ("umix_s", um, sm.u, 1e-12, 1e-14),
-            ("eval_n", _eval_j("nfw", grid, st), sn.u, 1e-8, 1e-12), ("eval_m", _eval_j("mixed", grid, st, _EP), sm.u, 1e-8, 1e-12),
+            ("unfw", np.asarray(_unfw_j(k3, cr, rsr, 1.0, truncation_convention="legacy_fixed_c"))[sl], lv[f"m2_{lbl}_unfw"], 1e-13, 1e-14),
+            ("unfw_l", np.asarray(_unfw_j(k3, cr, rsr, _EP["lambda_NFW"], truncation_convention="legacy_fixed_c"))[sl], lv[f"m2_{lbl}_unfw_l"], 1e-13, 1e-14),
+            ("uexp", np.asarray(_uexp_j(k3, rsr, _EP["tau_exp"], exp_convention="legacy_density3d"))[sl], lv[f"m2_{lbl}_uexp"], 1e-14, 1e-15),
+            ("umix", um[sl], lv[f"m2_{lbl}_umix_fn"], 1e-12, 1e-14), ("umix_s", um[sl], lv[f"m2_{lbl}_umix_sat"], 1e-12, 1e-14),
+            ("eval_n", np.asarray(_eval_j("nfw", grid, st))[sl], lv[f"m2_{lbl}_unfw"], 1e-8, 1e-12), ("eval_m", np.asarray(_eval_j("mixed", grid, st, _EP))[sl], lv[f"m2_{lbl}_umix_sat"], 1e-8, 1e-12),
         ):
-            _AC(np.asarray(got), ref, rtol=rt, atol=at, err_msg=f"{lbl}:{nm}")
-    s5 = SatProfile(camb_cosmo_mnu, profile_type="nfw", delta_h=500)
+            _AC(got, ref, rtol=rt, atol=at, err_msg=f"{lbl}:{nm}")
     with pytest.warns(UserWarning, match="legacy_dopplercib"):
         st5 = compute_halo_structure(camb_grid_mnu, delta_h=500.0, delta_wrt="mean", halo_convention="legacy_dopplercib", use_cb=False)
-    for attr, ref, rt in (("r_delta", s5.r200, 1e-14), ("c", s5.c, 1e-9), ("r_s", s5.rs, 1e-9), ("b_h", s5.bnu, 1e-11)):
-        _AC(np.asarray(getattr(st5, attr)), ref, rtol=rt)
+    for attr, key, rt in (("r_delta", "m2_mnu500_r200", 1e-14), ("c", "m2_mnu500_c", 1e-9), ("r_s", "m2_mnu500_rs", 1e-9), ("b_h", "m2_mnu500_bnu", 1e-11)):
+        _AC(np.asarray(getattr(st5, attr)), lv[key], rtol=rt)
 
 # 2. Tinker+2010 Eq. 6 & Table 2 oracle (200m/200c/500c) + extreme regimes
 def test_tinker10_bias_literature_oracle_and_extremes(camb_grid_mnu, camb_grid_massless):
@@ -160,7 +158,7 @@ def test_tinker10_bias_literature_oracle_and_extremes(camb_grid_mnu, camb_grid_m
     _AC(g1, _fd(lambda t: float(_tk_vgh(jnp.asarray(t))[0]), t1), rtol=1e-7, atol=1e-10)
 
 # 3. DK15 concentration Table 3 oracle & legacy nu_def="r_delta" parity
-def test_dk15_concentration_oracle_and_legacy_r_delta_parity(camb_cosmo_mnu, camb_grid_mnu):
+def test_dk15_concentration_oracle_and_legacy_r_delta_parity(camb_grid_mnu, legacy_parity_vectors):
     """DK15 Table 3 median/mean formula oracle + legacy nu_def='r_delta' parity."""
     g = camb_grid_mnu
     cm, cmean = np.asarray(_dk_j(g, use_mean=False)), np.asarray(_dk_j(g, use_mean=True))
@@ -175,7 +173,7 @@ def test_dk15_concentration_oracle_and_legacy_r_delta_parity(camb_cosmo_mnu, cam
     _AC(np.asarray(stmean.r_s), np.asarray(stmean.r_delta) / np.asarray(stmean.c), rtol=1e-14)
     with pytest.warns(UserWarning, match="r_delta"):
         c_leg = np.asarray(diemer_kravtsov_concentration(g, use_mean=False, nu_def="r_delta", use_cb=False))
-    _AC(c_leg, SatProfile(camb_cosmo_mnu, profile_type="nfw", delta_h=200).c, rtol=1e-9, atol=0.0)
+    _AC(c_leg, legacy_parity_vectors["m2_mnu_c"], rtol=1e-9, atol=0.0)
     # Galaxy-halo subrange Mh in [1e10, 1e15], z in [0.25, 1.83] (below DK15 high-nu upturn)
     assert np.all(c_leg[20:71, 1:10] > cm[20:71, 1:10]) and float(np.median(c_leg[20:71, 1:10] / cm[20:71, 1:10])) > 1.5
 

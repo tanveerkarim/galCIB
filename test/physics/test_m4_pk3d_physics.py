@@ -15,7 +15,6 @@
 
 from dataclasses import replace
 import math
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -34,9 +33,9 @@ from galCIB.physics.cib.sfr import M21_SFR_SPEC
 from galCIB.physics.galaxy.models import DESI_ELG_HOD_SPEC
 from galCIB.physics.galaxy.observables import effective_galaxy_bias
 from galCIB.powerspectra import (
-    DEFAULT_HMALPHA, PkBuilder, combine_1h_2h, damp_one_halo, hmcode2020_kstar,
-    one_halo_power_spectrum, power_spectrum_3d, tracer_effective_bias,
-    two_halo_power_spectrum,
+    DEFAULT_HMALPHA, combine_1h_2h, damp_one_halo, hmcode2020_kstar,
+    one_halo_power_spectrum, power_spectrum_3d, symmetric_matrix_from_triu,
+    tracer_effective_bias, two_halo_power_spectrum,
 )
 from galCIB.tracers import CIBTracer, GalaxySurvey, GalaxyTracer, MagnificationTracer
 
@@ -102,14 +101,11 @@ def camb_env(camb_grid_mnu, planck_bandpasses_512):
 
 
 # 1. Exact legacy PkBuilder parity (hmalpha=1.0, undamped, include_cross_cen_cen=True)
-def test_legacy_pkbuilder_exact_parity(camb_env):
-    """Exact (<1e-12) parity vs legacy PkBuilder for P_gg, jbar*P_gI, and jbar*jbar*P_II."""
-    g, st, u_nfw, _, _, gal, _, cib, _, _ = camb_env
-    cosmo_s = SimpleNamespace(k=np.asarray(g.k), z=np.asarray(g.z), Mh=np.asarray(g.Mh), log10Mh=np.asarray(g.log10Mh), hmf_grid=np.asarray(g.hmf_grid), pk_grid=np.asarray(g.pk_cb_grid))
-    hod_s = SimpleNamespace(ncen=lambda _t: np.asarray(gal.occupation.ncen), nsat=lambda _t: np.asarray(gal.occupation.nsat))
-    cib_s = SimpleNamespace(cosmo=cosmo_s, update=lambda *_: None, get_djc=lambda: np.asarray(cib.emissivity.dj_cen), get_djsub=lambda: np.asarray(cib.emissivity.dj_sub))
-    pk_leg = PkBuilder(hod_s, cib_s, SimpleNamespace(u=np.asarray(u_nfw), bnu=np.asarray(st.b_h), profile_type="nfw"), SimpleNamespace(u=np.asarray(u_nfw), bnu=np.asarray(st.b_h), profile_type="nfw"))
-    pk_leg.compute_pk(hmalpha=1.0, return_full_matrix_II=True)
+def test_legacy_pkbuilder_exact_parity(camb_env, legacy_parity_vectors):
+    """Exact (<1e-12) parity vs pinned legacy PkBuilder for P_gg, jbar*P_gI, and jbar*jbar*P_II."""
+    g, st, _, _, _, gal, _, cib, _, _ = camb_env
+    lv = legacy_parity_vectors
+    _unpack = lambda a: np.asarray(jax.vmap(jax.vmap(lambda v: symmetric_matrix_from_triu(v, 3), in_axes=-1, out_axes=-1), in_axes=-1, out_axes=-1)(jnp.asarray(a)))  # noqa: E731
 
     p_gg = _pk3d_jit(g, gal, structure=st, hmalpha=1.0, one_halo_damping=False)
     p_gI = _pk3d_jit(g, gal, cib, structure=st, hmalpha=1.0, one_halo_damping=False, include_cross_cen_cen=True)
@@ -117,9 +113,9 @@ def test_legacy_pkbuilder_exact_parity(camb_env):
     jb = np.asarray(cib.jbar)
     j_gI, j_II = jb[:, None, :], jb[:, None, None, :] * jb[None, :, None, :]
     for label, lhs, rhs in (
-        ("Pgg 1h", p_gg.p_1h, pk_leg.pk_gg_1h), ("Pgg 2h", p_gg.p_2h, pk_leg.pk_gg_2h), ("Pgg tot", p_gg.p_tot, pk_leg.pk_gg_tot),
-        ("PgI 1h", j_gI * np.asarray(p_gI.p_1h), pk_leg.pk_gI_1h), ("PgI 2h", j_gI * np.asarray(p_gI.p_2h), pk_leg.pk_gI_2h), ("PgI tot", j_gI * np.asarray(p_gI.p_tot), pk_leg.pk_gI_tot),
-        ("PII 1h", j_II * np.asarray(p_II.p_1h), pk_leg.pk_II_1h), ("PII 2h", j_II * np.asarray(p_II.p_2h), pk_leg.pk_II_2h), ("PII tot", j_II * np.asarray(p_II.p_tot), pk_leg.pk_II_tot),
+        ("Pgg 1h", p_gg.p_1h, lv["m4_pk_gg_1h"]), ("Pgg 2h", p_gg.p_2h, lv["m4_pk_gg_2h"]), ("Pgg tot", p_gg.p_tot, lv["m4_pk_gg_tot"]),
+        ("PgI 1h", j_gI * np.asarray(p_gI.p_1h), lv["m4_pk_gI_1h"]), ("PgI 2h", j_gI * np.asarray(p_gI.p_2h), lv["m4_pk_gI_2h"]), ("PgI tot", j_gI * np.asarray(p_gI.p_tot), lv["m4_pk_gI_tot"]),
+        ("PII 1h", j_II * np.asarray(p_II.p_1h), _unpack(lv["m4_pk_II_1h"])), ("PII 2h", j_II * np.asarray(p_II.p_2h), _unpack(lv["m4_pk_II_2h"])), ("PII tot", j_II * np.asarray(p_II.p_tot), _unpack(lv["m4_pk_II_tot"])),
     ):
         npt.assert_allclose(np.asarray(lhs), rhs, rtol=1e-12, atol=0.0, err_msg=label)
 

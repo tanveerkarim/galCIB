@@ -15,7 +15,6 @@
 from dataclasses import dataclass
 import math
 from pathlib import Path
-from types import SimpleNamespace
 import warnings
 
 import jax
@@ -26,16 +25,16 @@ import numpy.testing as npt
 import pytest
 from scipy.integrate import simpson
 
-from galCIB.analysis.pipeline import AnalysisModel
 from galCIB.cosmology.grid import CosmologyGrid
 from galCIB.halo.profiles import nfw_profile
 from galCIB.halo.structure import HaloStructure, compute_halo_structure
 from galCIB.numerics.config import enable_x64
+from galCIB.numerics.quadrature import simpson_integrate
 from galCIB.physics.cib.sed import load_m21_planck_sed
 from galCIB.physics.cib.sfr import M21_SFR_SPEC
 from galCIB.physics.galaxy.models import DESI_ELG_HOD_SPEC
 from galCIB.powerspectra import (
-    PkBuilder, PowerSpectrum3D, angular_power_spectrum, limber_project,
+    PowerSpectrum3D, angular_power_spectrum, limber_project,
     observed_galaxy_auto_cl, observed_galaxy_cib_cl, precompute_limber_weights,
     symmetric_matrix_from_triu,
 )
@@ -177,9 +176,9 @@ def test_analytic_power_law_limber_and_interp_modes():
 
 
 # 2. Exact legacy AnalysisModel parity (lin_k, clamp, legacy_dopplercib, offsets 0.5 & 0.0)
-def test_legacy_analysis_model_exact_parity(camb_grid_massless, m21_sed_hfi):
-    """Exact (<1e-12) parity vs legacy AnalysisModel for C_gg, C_gI, C_II at offset 0.5 & 0.0."""
-    g = camb_grid_massless
+def test_legacy_analysis_model_exact_parity(camb_grid_massless, m21_sed_hfi, legacy_parity_vectors):
+    """Exact (<1e-12) parity vs pinned legacy AnalysisModel for C_gg, C_gI, C_II at offset 0.5 & 0.0."""
+    g, lv = camb_grid_massless, legacy_parity_vectors
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         st = _struct_jit(g, halo_convention="legacy_dopplercib")
@@ -189,48 +188,43 @@ def test_legacy_analysis_model_exact_parity(camb_grid_massless, m21_sed_hfi):
     cib = CIBTracer.from_model(g, st, m21_sed_hfi, sfr_model="M21", profile=u, color_correction="planck")
     mu_lin = MagnificationTracer.from_survey(g, surv, matter_model="halofit", pk_nl=g.pk_grid)
 
-    cosmo_s = SimpleNamespace(k=np.asarray(g.k), z=np.asarray(g.z), Mh=np.asarray(g.Mh), log10Mh=np.asarray(g.log10Mh), hmf_grid=np.asarray(g.hmf_grid), pk_grid=np.asarray(g.pk_grid), chi=np.asarray(g.chi), geom_factor=np.asarray(g.geom_factor))
-    hod_s = SimpleNamespace(ncen=lambda _t: np.asarray(gal.occupation.ncen), nsat=lambda _t: np.asarray(gal.occupation.nsat))
-    cib_s = SimpleNamespace(cosmo=cosmo_s, update=lambda *_: None, get_djc=lambda: np.asarray(cib.emissivity.dj_cen), get_djsub=lambda: np.asarray(cib.emissivity.dj_sub))
-    prof_s = SimpleNamespace(u=np.asarray(u), bnu=np.asarray(st.b_h), profile_type="nfw")
-    pk_leg = PkBuilder(hod_s, cib_s, prof_s, prof_s)
-    pk_leg.compute_pk(hmalpha=1.0, return_full_matrix_II=False)
-
     ell = jnp.array([25.0, 200.0, 800.0, 1500.0], dtype=jnp.float64)
-    jb = np.asarray(cib.jbar)
-    surv_s = SimpleNamespace(Wg=np.asarray(gal.W_g), Wcib=1.0 / (1.0 + np.asarray(g.z)), Wmu=np.asarray(gal.W_mu), ells=np.asarray(ell), z=np.asarray(g.z), nu_obs=[353, 545, 857])
-    p_II_1h, p_II_2h, p_II_tot = _unpack_triu_4d(pk_leg.pk_II_1h), _unpack_triu_4d(pk_leg.pk_II_2h), _unpack_triu_4d(pk_leg.pk_II_tot)
     iu, ju = np.triu_indices(3)
     sn_gI = np.array([1.2e-3, 2.5e-3, 4.1e-3])
     sn_II_triu = np.array([250.0, 120.0, 90.0, 600.0, 310.0, 1400.0])
-    sn_II_mat = np.asarray(symmetric_matrix_from_triu(sn_II_triu, 3))
-    jb_2 = jb[:, None, None, :] * jb[None, :, None, :]
+    sn_II_mat = symmetric_matrix_from_triu(sn_II_triu, 3)
 
-    for off in (0.5, 0.0):
+    # Legacy PkBuilder.pk_{gmu,muI}_2h included u(k, M, z) in the 2h bias integral.
+    bg_k = simpson_integrate(g.hmf_grid[None] * st.b_h[None] * ((gal.occupation.ncen[None] + gal.occupation.nsat[None] * u) / gal.nbar_g[None, None, :]), g.w_log10Mh, axis=1)
+    pk_gmu_leg = bg_k * g.pk_grid
+    p_gm_leg = _wrap_pk3d(jnp.zeros_like(pk_gmu_leg)[None, None], pk_gmu_leg[None, None], pk_gmu_leg[None, None], a="elg", b="elg_mu", is_auto=False, na=1, nb=1)
+    dj_cib = cib.emissivity.dj_cen[:, None, :, :] + cib.emissivity.dj_sub[:, None, :, :] * u[None, :, :, :]
+    bI_k = simpson_integrate(g.hmf_grid[None, None] * st.b_h[None, None] * dj_cib, g.w_log10Mh, axis=2) / cib.jbar[:, None, :]
+    pk_mI_leg = bI_k * g.pk_grid[None]
+    p_mI_leg = _wrap_pk3d(jnp.zeros_like(pk_mI_leg)[None], pk_mI_leg[None], pk_mI_leg[None], a="elg_mu", b="cib", is_auto=False, na=1, nb=3)
+
+    for off, off_tag in ((0.5, "0p5"), (0.0, "0p0")):
         kw = dict(ell=ell, limber_offset=off, interp_mode="lin_k", oob_policy="clamp")
-        cl_gg_w = _limber_jit(g, _wrap_pk3d(pk_leg.pk_gg_1h[None, None], pk_leg.pk_gg_2h[None, None], pk_leg.pk_gg_tot[None, None], a="g", b="g", is_auto=True, na=1, nb=1), gal, **kw)
-        cl_gm_w = _limber_jit(g, _wrap_pk3d(np.zeros_like(pk_leg.pk_gmu_2h)[None, None], pk_leg.pk_gmu_2h[None, None], pk_leg.pk_gmu_2h[None, None], a="g", b="mu", is_auto=False, na=1, nb=1), gal, mu_lin, **kw)
-        cl_mm_w = _limber_jit(g, _wrap_pk3d(np.zeros_like(pk_leg.pk_mumu_2h)[None, None], pk_leg.pk_mumu_2h[None, None], pk_leg.pk_mumu_2h[None, None], a="mu", b="mu", is_auto=True, na=1, nb=1), mu_lin, **kw)
-        cl_gI_w = _limber_jit(g, _wrap_pk3d(pk_leg.pk_gI_1h[None] / jb[None, :, None, :], pk_leg.pk_gI_2h[None] / jb[None, :, None, :], pk_leg.pk_gI_tot[None] / jb[None, :, None, :], a="g", b="I", is_auto=False, na=1, nb=3), gal, cib, apply_color_correction=False, **kw)
-        cl_mI_w = _limber_jit(g, _wrap_pk3d(np.zeros_like(pk_leg.pk_muI_2h)[None], pk_leg.pk_muI_2h[None] / jb[None, :, None, :], pk_leg.pk_muI_2h[None] / jb[None, :, None, :], a="mu", b="I", is_auto=False, na=1, nb=3), mu_lin, cib, apply_color_correction=False, **kw)
-        pk_II_w = _wrap_pk3d(p_II_1h / jb_2, p_II_2h / jb_2, p_II_tot / jb_2, a="I", b="I", is_auto=True, na=3, nb=3)
-
-        for cc_sn in (True, False):
-            am = AnalysisModel(surv_s, pk_leg, limber_offset=off, color_correct_shot_noise=cc_sn)
-            cgg_leg, cgI_leg, cII_leg = am.update_cl(hmalpha=1.0, theta_sn_gI=sn_gI, theta_sn_II=sn_II_triu)
-            npt.assert_allclose(np.asarray(cl_gg_w.cl_tot + 2.0 * cl_gm_w.cl_tot + cl_mm_w.cl_tot)[0, 0], cgg_leg, rtol=1e-12, atol=0.0)
-            cl_II_w = _limber_jit(g, pk_II_w, cib, shot_noise=sn_II_mat, color_correct_shot_noise=cc_sn, **kw)
-            npt.assert_allclose(np.asarray(cl_II_w.cl_tot)[iu, ju], cII_leg, rtol=1e-12, atol=0.0)
-            cc_vec, cgI_raw = np.asarray(cib.color_correction)[:, None], np.asarray(cl_gI_w.cl_tot[0] + cl_mI_w.cl_tot[0])
-            npt.assert_allclose((cgI_raw + sn_gI[:, None]) * cc_vec if cc_sn else cgI_raw * cc_vec + sn_gI[:, None], cgI_leg, rtol=1e-12, atol=0.0)
-
-        cgg_0, cgI_0, cII_0 = AnalysisModel(surv_s, pk_leg, limber_offset=off, color_correct_shot_noise=True).update_cl(hmalpha=1.0, theta_sn_gI=np.zeros(3), theta_sn_II=np.zeros(6))
         c_gg_j = _ang_jit(g, gal, structure=st, hmalpha=1.0, one_halo_damping=False, **kw)
-        c_gI_j = _ang_jit(g, gal, cib, structure=st, hmalpha=1.0, one_halo_damping=False, include_cross_cen_cen=True, **kw)
+        c_gm_j = _limber_jit(g, p_gm_leg, gal, mu_lin, **kw)
+        c_mm_j = _ang_jit(g, mu_lin, **kw)
+        c_gI_j = _ang_jit(g, gal, cib, structure=st, hmalpha=1.0, one_halo_damping=False, include_cross_cen_cen=True, apply_color_correction=False, **kw)
+        c_mI_j = _limber_jit(g, p_mI_leg, mu_lin, cib, apply_color_correction=False, **kw)
         c_II_j = _ang_jit(g, cib, structure=st, hmalpha=1.0, one_halo_damping=False, **kw)
-        npt.assert_allclose(np.asarray(c_gg_j.cl_clust), cgg_0 - 2.0 * np.asarray(cl_gm_w.cl_tot[0, 0]) - np.asarray(cl_mm_w.cl_tot[0, 0]), rtol=1e-12, atol=0.0)
-        npt.assert_allclose(np.asarray(c_gI_j.cl_clust), cgI_0 - np.asarray(cl_mI_w.cl_tot[0]) * np.asarray(cib.color_correction)[:, None], rtol=1e-12, atol=0.0)
-        npt.assert_allclose(np.asarray(c_II_j.cl_clust)[iu, ju], cII_0, rtol=1e-12, atol=0.0)
+
+        cgg_jax = np.asarray(c_gg_j.cl_clust) + 2.0 * np.asarray(c_gm_j.cl_tot[0, 0]) + np.asarray(c_mm_j.cl_tot)
+        cgI_raw_jax = np.asarray(c_gI_j.cl_clust) + np.asarray(c_mI_j.cl_tot[0])
+        cc_vec = np.asarray(cib.color_correction)[:, None]
+        for cc_sn, cc_tag in ((True, "T"), (False, "F")):
+            cgg_leg, cgI_leg, cII_leg = lv[f"m4_cl_{off_tag}_{cc_tag}_cgg"], lv[f"m4_cl_{off_tag}_{cc_tag}_cgI"], lv[f"m4_cl_{off_tag}_{cc_tag}_cII"]
+            npt.assert_allclose(cgg_jax, cgg_leg, rtol=1e-12, atol=0.0)
+            npt.assert_allclose((cgI_raw_jax + sn_gI[:, None]) * cc_vec if cc_sn else cgI_raw_jax * cc_vec + sn_gI[:, None], cgI_leg, rtol=1e-12, atol=0.0)
+            cII_obs = _ang_jit(g, cib, structure=st, hmalpha=1.0, one_halo_damping=False, shot_noise=sn_II_mat, color_correct_shot_noise=cc_sn, **kw)
+            npt.assert_allclose(np.asarray(cII_obs.cl_tot)[iu, ju], cII_leg, rtol=1e-12, atol=0.0)
+
+        npt.assert_allclose(np.asarray(c_gg_j.cl_clust), lv[f"m4_cl_{off_tag}_0_cgg"] - 2.0 * np.asarray(c_gm_j.cl_tot[0, 0]) - np.asarray(c_mm_j.cl_tot), rtol=1e-12, atol=0.0)
+        npt.assert_allclose(np.asarray(c_gI_j.cl_clust) * cc_vec, lv[f"m4_cl_{off_tag}_0_cgI"] - np.asarray(c_mI_j.cl_tot[0]) * cc_vec, rtol=1e-12, atol=0.0)
+        npt.assert_allclose(np.asarray(c_II_j.cl_clust)[iu, ju], lv[f"m4_cl_{off_tag}_0_cII"], rtol=1e-12, atol=0.0)
 
 
 # 3. M21 Planck CIB benchmarks, MJy/sr scaling, CC shot-noise identity & single-pass CC

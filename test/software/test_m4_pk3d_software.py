@@ -19,7 +19,7 @@ from galCIB.physics.cib.emissivity import CIBEmissivity
 from galCIB.physics.cib.sed import BandpassSet
 from galCIB.physics.galaxy.models import HODOccupation
 from galCIB.powerspectra import (
-    DEFAULT_HMALPHA, VALID_DECOMPOSITIONS, PkBuilder, PowerSpectrum3D,
+    DEFAULT_HMALPHA, VALID_DECOMPOSITIONS, PowerSpectrum3D,
     combine_1h_2h, damp_one_halo, hmcode2020_kstar, one_halo_power_spectrum,
     power_spectrum_3d, tracer_effective_bias, two_halo_power_spectrum,
 )
@@ -127,7 +127,7 @@ def test_exports_and_module_hygiene() -> None:
         "two_halo_power_spectrum", "power_spectrum_3d", "tracer_effective_bias",
     }
     assert expected.issubset(powerspectra.__all__) and expected.issubset(galCIB.__all__)
-    assert "PkBuilder" in powerspectra.__all__ and galCIB.PkBuilder is PkBuilder
+    assert "PkBuilder" not in powerspectra.__all__ and not hasattr(galCIB, "PkBuilder")
     for name in expected:
         assert getattr(galCIB, name) is getattr(powerspectra, name), f"Mismatch for {name}"
     assert DEFAULT_HMALPHA == 0.7 and VALID_DECOMPOSITIONS == ("halo_model", "nonlinear_field")

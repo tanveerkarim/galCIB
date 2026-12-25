@@ -21,11 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.integrate import simpson
 
-from galCIB.cib.cibmodel import CIBModel
-from galCIB.cib.sfrmodel import SFRModel
-from galCIB.cib.snumodel import SnuModel
 from galCIB.cosmology.grid import CosmologyGrid
-from galCIB.galaxy.registry import get_hod_model
 from galCIB.halo.profiles import nfw_profile
 from galCIB.halo.structure import HaloStructure, compute_halo_structure
 from galCIB.numerics.config import enable_x64
@@ -35,7 +31,7 @@ from galCIB.physics.cib.observables import (
     mean_cib_halo_mass, mean_cib_intensity, mean_emissivity, sfrd,
 )
 from galCIB.physics.cib.sed import Y23_SED_SPEC
-from galCIB.physics.cib.sfr import DEFAULT_FSUB, M21_SFR_SPEC, evaluate_sfr
+from galCIB.physics.cib.sfr import M21_SFR_SPEC, evaluate_sfr
 
 enable_x64()
 
@@ -172,17 +168,10 @@ def test_analytic_closed_form_quadrature_and_summary_consistency():
 
 
 # 2. Legacy NumPy CIBModel + scipy.integrate.simpson + Tinker+2010 Eq. 6 parity
-def test_legacy_numpy_simpson_and_cibmodel_parity(camb_cosmo_massless, camb_grid_massless, m21_planck_sed_all):
-    """All 6 observables match legacy CIBModel + SciPy Simpson + NumPy Tinker+2010 Eq. 6."""
-    hod_ir = get_hod_model("Zheng05", camb_cosmo_massless)
-    cib_leg = CIBModel(
-        hod_IR=hod_ir, sfr_model=SFRModel("M21", hod_ir, fsub=DEFAULT_FSUB),
-        snu_model=SnuModel("M21", camb_cosmo_massless, survey=None, nu_prime=list(_HFI_FREQS), m21_fdata=str(_FITS_PATH)),
-        Nm_sub=98,
-    )
+def test_legacy_numpy_simpson_and_cibmodel_parity(camb_grid_massless, m21_planck_sed_all, legacy_parity_vectors):
+    """All 6 observables match pinned legacy CIBModel + SciPy Simpson + NumPy Tinker+2010 Eq. 6."""
     params = M21_SFR_SPEC.defaults()
-    cib_leg.update(tuple(params[k] for k in ("eta_max", "log10Mpeak", "sigmaM0", "tau", "zc")), None, (1.0, 0.4))
-    djc, djs = cib_leg.get_djc(), cib_leg.get_djsub()
+    djc, djs = legacy_parity_vectors["m3_obs_djc"], legacy_parity_vectors["m3_obs_djs"]
     dj_tot = djc + djs
 
     st = _struct_jit(camb_grid_massless)

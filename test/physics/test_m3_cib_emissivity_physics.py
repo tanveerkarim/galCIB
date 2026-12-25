@@ -16,7 +16,6 @@ Independent oracles covering:
 from dataclasses import replace
 import math
 from pathlib import Path
-from types import SimpleNamespace
 import warnings
 
 import jax
@@ -24,21 +23,16 @@ import jax.numpy as jnp
 import numpy as np
 from scipy.special import erfc
 
-from galCIB.cib.cibmodel import CIBModel
-from galCIB.cib.sfrmodel import SFRModel
-from galCIB.cib.snumodel import SnuModel
-from galCIB.galaxy.registry import get_hod_model
 from galCIB.numerics.config import enable_x64
 from galCIB.physics.cib.emissivity import (
     KENNICUTT_K, NCEN_IR_ELG_SPEC, NCEN_IR_GHOD_SPEC, NCEN_IR_ZHENG05_SPEC,
     CIBEmissivity, combine_cib_emissivity, evaluate_cib_emissivity,
 )
 from galCIB.physics.cib.sed import BandpassSet, Y23_SED_SPEC, theta_y23
-from galCIB.physics.cib.sfr import DEFAULT_FSUB, M21_SFR_SPEC, Y23_SFR_SPEC, SFRGrid, evaluate_sfr
+from galCIB.physics.cib.sfr import M21_SFR_SPEC, Y23_SFR_SPEC, SFRGrid, evaluate_sfr
 from galCIB.physics.galaxy.models import (
     DESI_ELG_HOD, GHOD_HOD, ZHENG05_HOD, ncen_ghod, ncen_mhmq, ncen_zheng05,
 )
-from galCIB.utils.io import load_my_filters
 
 enable_x64()
 
@@ -103,51 +97,30 @@ _tiny_sfr_grad = jax.jit(
 
 
 # 1. Legacy NumPy CIBModel parity (M21+M21 and M21+Y23+Zheng05 + low-mass tail)
-def test_legacy_parity_m21_sfr_m21_sed(camb_cosmo_mnu, camb_grid_mnu, m21_planck_sed_all):
-    """M21 SFR + M21 SED (ncen_ir=None) matches legacy CIBModel to < 1e-12."""
-    hod_ir = get_hod_model("Zheng05", camb_cosmo_mnu)
-    cib_leg = CIBModel(
-        hod_IR=hod_ir,
-        sfr_model=SFRModel("M21", hod_ir, fsub=DEFAULT_FSUB),
-        snu_model=SnuModel("M21", camb_cosmo_mnu, survey=None, nu_prime=list(_HFI_FREQS), m21_fdata=str(_FITS_PATH)),
-        Nm_sub=98,
-    )
+def test_legacy_parity_m21_sfr_m21_sed(camb_grid_mnu, m21_planck_sed_all, legacy_parity_vectors):
+    """M21 SFR + M21 SED (ncen_ir=None) matches pinned legacy CIBModel to < 1e-12."""
     params = M21_SFR_SPEC.defaults()
-    cib_leg.update(tuple(params[k] for k in ("eta_max", "log10Mpeak", "sigmaM0", "tau", "zc")), None, (1.0, 0.4))
-    assert np.all(cib_leg._Ncen_IR == 1.0)
-
     res = _eval_leg_m21(camb_grid_mnu, m21_planck_sed_all, params)
-    for jax_arr, leg_arr in ((np.asarray(res.dj_cen), cib_leg.get_djc()), (np.asarray(res.dj_sub), cib_leg.get_djsub())):
+    for jax_arr, leg_arr in (
+        (np.asarray(res.dj_cen), legacy_parity_vectors["m3_em_m21_djc"]),
+        (np.asarray(res.dj_sub), legacy_parity_vectors["m3_em_m21_djs"]),
+    ):
         sig = leg_arr > 1e-25 * np.max(leg_arr)
         assert np.any(sig)
         np.testing.assert_allclose(jax_arr[sig], leg_arr[sig], rtol=1e-12, atol=0.0)
 
 
-def test_legacy_parity_y23_sed_zheng05_and_low_mass_tail(camb_cosmo_mnu, camb_grid_mnu, planck_bandpasses_all):
-    """M21 SFR + Y23 SED + Zheng05 matches legacy (< 1e-5) and fixes low-mass 1+erf cancellation."""
-    nu_3 = [353, 545, 857]
-    survey_stub = SimpleNamespace(nu_obs=nu_3, filters=load_my_filters(str(_FILTER_DIR) + "/", nu_obs=nu_3))
-    hod_ir = get_hod_model("Zheng05", camb_cosmo_mnu)
-    cib_leg = CIBModel(
-        hod_IR=hod_ir,
-        sfr_model=SFRModel("M21", hod_ir, fsub=DEFAULT_FSUB),
-        snu_model=SnuModel("Y23", camb_cosmo_mnu, survey=survey_stub),
-        Nm_sub=98,
-    )
-    # Exact test_end_to_end.py fiducial parameters
+def test_legacy_parity_y23_sed_zheng05_and_low_mass_tail(camb_grid_mnu, planck_bandpasses_all, legacy_parity_vectors):
+    """M21 SFR + Y23 SED + Zheng05 matches pinned legacy (< 1e-5) and fixes low-mass 1+erf cancellation."""
     sfr_p = {"eta_max": 1.0, "log10Mpeak": 11.78, "sigmaM0": 2.47, "tau": 0.45, "zc": 1.93, "mup_Mpeak": 0.0}
     sed_p = {"log10L0": math.log10(5e-14), "beta_dust": 1.98, "T0": 21.13, "alpha_dust": 0.21, "gamma_dust": 1.7}
     ncen_p = {"log10Mmin": 11.47, "sigma_lnM": 0.4, "mup_Mmin": 0.0}
-    cib_leg.update(
-        (1.0, 11.78, 2.47, 0.45, 1.93), (5e-14, 1.98, 21.13, 0.21, 1.7), (11.47, 0.4),
-    )
-
     bp_3 = BandpassSet(
         planck_bandpasses_all.nu_obs_hz[3:], planck_bandpasses_all.weights[3:], planck_bandpasses_all.nu_eff_ghz[3:]
     )
     res = _eval_leg_y23(camb_grid_mnu, bp_3, sfr_p, sed_p, ncen_p)
     djc_jax, djs_jax = np.asarray(res.dj_cen), np.asarray(res.dj_sub)
-    djc_leg, djs_leg = cib_leg.get_djc(), cib_leg.get_djsub()
+    djc_leg, djs_leg = legacy_parity_vectors["m3_em_y23_djc"], legacy_parity_vectors["m3_em_y23_djs"]
 
     sig_c, sig_s = djc_leg > 1e-10 * np.max(djc_leg), djs_leg > 1e-25 * np.max(djs_leg)
     assert np.any(sig_c) and np.any(sig_s)

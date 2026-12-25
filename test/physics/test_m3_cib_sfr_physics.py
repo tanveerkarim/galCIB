@@ -12,7 +12,6 @@ Tests ``galCIB.physics.cib.sfr`` against independent oracles:
 """
 
 import math
-from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -21,9 +20,6 @@ import pytest
 from scipy.integrate import quad
 from scipy.special import gamma, gammainc
 
-from galCIB.cib.cibmodel import CIBModel
-from galCIB.cib.sfrmodel import SFRModel
-from galCIB.cib.utils import _compute_BAR_grid
 from galCIB.numerics.config import enable_x64
 from galCIB.numerics.quadrature import simpson_integrate, simpson_weights
 from galCIB.physics.cib.sfr import (
@@ -82,28 +78,16 @@ _sfr_sub_grad_emax = {
 
 
 # 1. Legacy NumPy parity (massless Planck18, use_cb=False, use_exact_Ez=False)
-def test_legacy_numpy_parity_bar_sfr_cen_and_sub(camb_cosmo_massless, camb_grid_massless):
-    """JAX BAR (<1e-14), sfr_cen (<1e-12), and sfr_sub (<1e-12) match legacy NumPy."""
+def test_legacy_numpy_parity_bar_sfr_cen_and_sub(camb_grid_massless, legacy_parity_vectors):
+    """JAX BAR (<1e-14), sfr_cen (<1e-12), and sfr_sub (<1e-12) match pinned legacy NumPy."""
     bar_jax = np.asarray(baryon_accretion_rate(camb_grid_massless, use_cb=False, use_exact_Ez=False))
-    np.testing.assert_allclose(bar_jax, _compute_BAR_grid(camb_cosmo_massless)[0], rtol=1e-14, atol=0.0)
+    np.testing.assert_allclose(bar_jax, legacy_parity_vectors["m3_sfr_bar"], rtol=1e-14, atol=0.0)
 
     params = M21_SFR_SPEC.defaults()
-    theta_sfr = tuple(params[k] for k in ("eta_max", "log10Mpeak", "sigmaM0", "tau", "zc"))
-    hod_stub = SimpleNamespace(
-        cosmo=camb_cosmo_massless, z_ratio=camb_cosmo_massless.z / (1.0 + camb_cosmo_massless.z)
-    )
-    snu_stub = SimpleNamespace(survey=None, cosmo=camb_cosmo_massless)
-    sfr_legacy = SFRModel("M21", hod_stub, fsub=DEFAULT_FSUB)
-    cib_legacy = CIBModel(hod_stub, sfr_legacy, snu_stub, Nm_sub=98)
-
-    sfr_cen_ref = sfr_legacy(theta_sfr)
-    djsub_ref = cib_legacy._compute_djsub(sfr_cen_ref, np.ones((1, len(camb_cosmo_massless.z))), theta_sfr)
-    sfr_sub_ref = (djsub_ref / cib_legacy.geom_prefact_over_KC)[0]
-
     res_jax = _eval_legacy_m21_jit(camb_grid_massless, params)
     # atol=1e-30 avoids conditioning noise on ~1e-265 deep Gaussian-tail entries
-    np.testing.assert_allclose(np.asarray(res_jax.sfr_cen), sfr_cen_ref, rtol=1e-12, atol=1e-30)
-    np.testing.assert_allclose(np.asarray(res_jax.sfr_sub), sfr_sub_ref, rtol=1e-12, atol=1e-30)
+    np.testing.assert_allclose(np.asarray(res_jax.sfr_cen), legacy_parity_vectors["m3_sfr_cen"], rtol=1e-12, atol=1e-30)
+    np.testing.assert_allclose(np.asarray(res_jax.sfr_sub), legacy_parity_vectors["m3_sfr_sub"], rtol=1e-12, atol=1e-30)
 
 
 # 2. Independent adaptive scipy.integrate.quad oracle for Nm_sub=99

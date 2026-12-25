@@ -3,47 +3,91 @@
 - Color correction applied after shot noise by default (Maniyar+21)
 """
 
+from dataclasses import dataclass
+
+import jax
+import jax.numpy as jnp
+from jax import Array
 import numpy as np
 import numpy.testing as npt
 import pytest
 from astropy.cosmology import FlatLambdaCDM, Planck18
 
-from galCIB import AnalysisModel, Cosmology
+from galCIB import (
+    Cosmology,
+    CosmologyGrid,
+    PLANCK_CIB_COLOR_CORRECTIONS,
+    PowerSpectrum3D,
+    TracerHaloKernel,
+    limber_project,
+    symmetric_matrix_from_triu,
+)
 
 
-class _StubCosmo:
-    def __init__(self, z, k):
-        self.z = z
-        self.k = k
-        self.chi = np.linspace(1000.0, 3000.0, len(z))
-        self.geom_factor = np.ones_like(z)
+@jax.tree_util.register_pytree_node_class
+@dataclass(frozen=True)
+class _StubTracer:
+    W_2d: Array
+    halo_kernel: TracerHaloKernel
+    name: str
+    n_channels: int
+    is_multichannel: bool
+    color_correction: Array | None = None
+    color_correct_shot_noise: bool = True
+    shot_noise: Array | None = None
+    use_little_h: bool = False
+
+    @property
+    def kind(self) -> str:
+        return self.halo_kernel.kind
+
+    def tree_flatten(self):
+        return (self.W_2d, self.halo_kernel, self.color_correction, self.shot_noise), (
+            self.name,
+            self.n_channels,
+            self.is_multichannel,
+            self.color_correct_shot_noise,
+            self.use_little_h,
+        )
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return cls(
+            W_2d=children[0],
+            halo_kernel=children[1],
+            color_correction=children[2],
+            shot_noise=children[3],
+            name=aux[0],
+            n_channels=aux[1],
+            is_multichannel=aux[2],
+            color_correct_shot_noise=aux[3],
+            use_little_h=aux[4],
+        )
 
 
-class _StubSurvey:
-    def __init__(self, z, ells, nu_obs):
-        self.z = z
-        self.ells = ells
-        self.nu_obs = nu_obs
-        self.Wg = np.ones_like(z)
-        self.Wcib = np.ones_like(z)
-        self.Wmu = np.zeros_like(z)
-
-
-class _StubPk:
-    def __init__(self, cosmo, n_nu):
-        self.cosmo = cosmo
-        self.n_nu = n_nu
-        self.n_pair = n_nu * (n_nu + 1) // 2
-        self.pk_mumu_2h = np.zeros((len(cosmo.k), len(cosmo.z)))
-
-    def compute_pk(self, **kwargs):
-        nk, nz = len(self.cosmo.k), len(self.cosmo.z)
-        pgg = np.ones((nk, nz))
-        pII = np.full((self.n_pair, nk, nz), 2.0)
-        pgI = np.full((self.n_nu, nk, nz), 3.0)
-        pgmu = np.zeros((nk, nz))
-        pmuI = np.zeros((self.n_nu, nk, nz))
-        return pgg, pII, pgI, pgmu, pmuI
+def _synth_grid(z: np.ndarray, k: np.ndarray) -> CosmologyGrid:
+    mh = np.logspace(11, 13, 5)
+    hz = np.full_like(z, 100.0)
+    chi = np.linspace(1000.0, 3000.0, len(z))
+    rho_c0 = 2.77536627e11 * 0.6766**2
+    return CosmologyGrid.from_arrays(
+        z=z,
+        k=k,
+        Mh=mh,
+        chi=chi,
+        Hz=hz,
+        H0=67.66,
+        Om0=0.3111,
+        Ode0=0.6889,
+        Ob_z=np.full_like(z, 0.049),
+        Om_z=np.full_like(z, 0.3111),
+        rho_crit=np.full_like(z, rho_c0),
+        mean_density0=0.3111 * rho_c0,
+        pk_grid=np.ones((len(k), len(z))),
+        dlnpk_dlnk=np.zeros((len(k), len(z))),
+        hmf_grid=np.ones((len(mh), len(z))),
+        use_little_h=False,
+    )
 
 
 def test_cosmology_defaults_to_astropy_planck18():
@@ -97,41 +141,92 @@ def test_cosmology_rejects_ambiguous_dual_specification():
 def test_shot_noise_color_correction_order():
     z = np.linspace(0.5, 1.5, 5)
     k = np.logspace(-3, 1, 20)
-    ells = np.array([100.0, 500.0, 1000.0])
-    nu_obs = [353, 545, 857]
+    ells = jnp.array([100.0, 500.0, 1000.0], dtype=jnp.float64)
+    nu_obs = (353, 545, 857)
+    grid = _synth_grid(z, k)
+    cc = np.array([PLANCK_CIB_COLOR_CORRECTIONS[nu] for nu in nu_obs], dtype=np.float64)
 
-    cosmo = _StubCosmo(z, k)
-    survey = _StubSurvey(z, ells, nu_obs)
-    pk = _StubPk(cosmo, len(nu_obs))
-
-    sn_gI = np.array([1.0, 2.0, 3.0])
-    sn_II = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0])
-
-    # Default: Maniyar+21 (color-correct after adding shot noise)
-    ana_default = AnalysisModel(survey=survey, pk3d=pk)
-    assert ana_default.color_correct_shot_noise is True
-    _, cgI_m21, cII_m21 = ana_default.update_cl(theta_sn_gI=sn_gI, theta_sn_II=sn_II)
-
-    # Zero shot noise baseline (pure clustering signal * cc)
-    _, cgI_nosn, cII_nosn = ana_default.update_cl(
-        theta_sn_gI=np.zeros(3), theta_sn_II=np.zeros(6)
+    ones_kz = jnp.ones((grid.Nk, grid.Nz), dtype=jnp.float64)
+    k_stub = TracerHaloKernel(kind="nonlinear_field", pk_nl=ones_kz)
+    gal = _StubTracer(
+        W_2d=jnp.ones((1, grid.Nz), dtype=jnp.float64),
+        halo_kernel=k_stub,
+        name="elg",
+        n_channels=1,
+        is_multichannel=False,
+        color_correct_shot_noise=False,
+    )
+    cib = _StubTracer(
+        W_2d=jnp.ones((3, grid.Nz), dtype=jnp.float64),
+        halo_kernel=k_stub,
+        name="cib",
+        n_channels=3,
+        is_multichannel=True,
+        color_correction=jnp.asarray(cc),
+        color_correct_shot_noise=True,
     )
 
-    # DopplerCIB convention (color-correct before adding shot noise)
-    ana_doppler = AnalysisModel(survey=survey, pk3d=pk, color_correct_shot_noise=False)
-    _, cgI_dop, cII_dop = ana_doppler.update_cl(theta_sn_gI=sn_gI, theta_sn_II=sn_II)
+    p_gI = PowerSpectrum3D(
+        jnp.zeros((1, 3, grid.Nk, grid.Nz)),
+        jnp.full((1, 3, grid.Nk, grid.Nz), 3.0),
+        jnp.full((1, 3, grid.Nk, grid.Nz), 3.0),
+        "elg",
+        "cib",
+        False,
+        False,
+        "halo_model",
+        1,
+        3,
+        False,
+        2,
+    )
+    p_II = PowerSpectrum3D(
+        jnp.zeros((3, 3, grid.Nk, grid.Nz)),
+        jnp.full((3, 3, grid.Nk, grid.Nz), 2.0),
+        jnp.full((3, 3, grid.Nk, grid.Nz), 2.0),
+        "cib",
+        "cib",
+        True,
+        False,
+        "halo_model",
+        3,
+        3,
+        False,
+        2,
+    )
+    sn_gI = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    sn_II_triu = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0], dtype=np.float64)
+    sn_II_mat = symmetric_matrix_from_triu(sn_II_triu, 3)
 
-    # Verify exact identities
-    npt.assert_allclose(cgI_m21, cgI_nosn + sn_gI[:, None] * ana_default.cc_gI)
-    npt.assert_allclose(cII_m21, cII_nosn + sn_II[:, None] * ana_default.cc_II)
+    # Default: Maniyar+21 (color-correct after adding shot noise)
+    cgI_m21 = np.asarray(limber_project(grid, p_gI, gal, cib, ell=ells, shot_noise=sn_gI).cl_tot)[0]
+    cgI_nosn = np.asarray(limber_project(grid, p_gI, gal, cib, ell=ells).cl_tot)[0]
+    cgI_dop = np.asarray(
+        limber_project(
+            grid, p_gI, gal, cib, ell=ells, shot_noise=sn_gI, color_correct_shot_noise=False
+        ).cl_tot
+    )[0]
+
+    cII_m21 = np.asarray(limber_project(grid, p_II, cib, ell=ells, shot_noise=sn_II_mat).cl_tot)
+    cII_nosn = np.asarray(limber_project(grid, p_II, cib, ell=ells).cl_tot)
+    cII_dop = np.asarray(
+        limber_project(
+            grid, p_II, cib, ell=ells, shot_noise=sn_II_mat, color_correct_shot_noise=False
+        ).cl_tot
+    )
+
+    cc_gI = cc[:, None]
+    cc_II = cc[:, None] * cc[None, :]
+    npt.assert_allclose(cgI_m21, cgI_nosn + sn_gI[:, None] * cc_gI)
+    npt.assert_allclose(cII_m21, cII_nosn + np.asarray(sn_II_mat)[:, :, None] * cc_II[:, :, None])
     npt.assert_allclose(cgI_dop, cgI_nosn + sn_gI[:, None])
-    npt.assert_allclose(cII_dop, cII_nosn + sn_II[:, None])
-    # Difference must be exactly sn * (cc - 1) across all ell
+    npt.assert_allclose(cII_dop, cII_nosn + np.asarray(sn_II_mat)[:, :, None])
     npt.assert_allclose(
-        cgI_m21 - cgI_dop,
-        np.broadcast_to(sn_gI[:, None] * (ana_default.cc_gI - 1.0), cgI_m21.shape),
+        cgI_m21 - cgI_dop, np.broadcast_to(sn_gI[:, None] * (cc_gI - 1.0), cgI_m21.shape)
     )
     npt.assert_allclose(
         cII_m21 - cII_dop,
-        np.broadcast_to(sn_II[:, None] * (ana_default.cc_II - 1.0), cII_m21.shape),
+        np.broadcast_to(
+            np.asarray(sn_II_mat)[:, :, None] * (cc_II[:, :, None] - 1.0), cII_m21.shape
+        ),
     )

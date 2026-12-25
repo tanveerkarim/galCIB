@@ -10,10 +10,10 @@ re-runs the *current* DopplerCIB on the grid the shared files define.
 
 The shared grid is not a free choice -- it is recorded in the files themselves:
 
-    tmp/hmf.npy, tmp/bnu.npy   (100, 20)   -> 100 masses, 20 redshifts
-    tmp/pz.npz  ['z']          (20,)       -> np.linspace(0.5, 1.5, 20)
+    test/reference/inputs/hmf.npy, bnu.npy  (100, 20) -> 100 masses, 20 redshifts
+    test/reference/inputs/pz.npz  ['z']     (20,)     -> np.linspace(0.5, 1.5, 20)
 
-and galCIB reproduces tmp/hmf.npy bit-exactly with
+and galCIB reproduces hmf.npy bit-exactly with
 Mh = np.logspace(7, 15, 100) on that redshift grid, which pins the mass grid.
 
 DopplerCIB itself is never edited: doppler_shim redirects its hardcoded paths.
@@ -25,7 +25,7 @@ ProfHODMore15.__init__ and Cib_halo.py:51-55 overwrites both with its own. So:
 
     internal : what DopplerCIB computes if you just run it (colossus HMF on
                its own grid, bias interpolated from the 210-point z grid)
-    shared   : hmfmz/biasmz forced to tmp/hmf.npy and tmp/bnu.npy
+    shared   : hmfmz/biasmz forced to test/reference/inputs/{hmf.npy,bnu.npy}
 
 Output: data/cl_galxcib_dopplercib_planck.npz
 """
@@ -46,8 +46,9 @@ from input_var_cibmean import data_var_iv  # noqa: E402
 from cosmo_related import cosmo_var_iv  # noqa: E402
 
 # --- the shared grid --------------------------------------------------------
+INPUTS_DIR = REPO / "test" / "reference" / "inputs"
 MASS = np.logspace(7, 15, 100)
-_pz = np.load(REPO / "tmp" / "pz.npz")
+_pz = np.load(INPUTS_DIR / "pz.npz")
 Z = _pz["z"]
 ELLS = np.linspace(100, 5000, 99)
 NU_ALL = [100.0, 143.0, 217.0, 353.0, 545.0, 857.0]
@@ -79,8 +80,8 @@ uni = cosmo_var_iv(MASS, Z, do_powerspec=1)
 cross = CIBxgal(driver, uni, "DESI_ELG", R_L)
 
 # Sanity: does DopplerCIB's own HMF match the shared one it was supposed to use?
-hmf_shared = np.load(REPO / "tmp" / "hmf.npy")
-bnu_shared = np.load(REPO / "tmp" / "bnu.npy")
+hmf_shared = np.load(INPUTS_DIR / "hmf.npy")
+bnu_shared = np.load(INPUTS_DIR / "bnu.npy")
 r_h = cross.hmfmz / hmf_shared
 r_b = cross.biasmz / bnu_shared
 print(f"[check] DopplerCIB hmf  / shared: {r_h.min():.6f} - {r_h.max():.6f}")
