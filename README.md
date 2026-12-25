@@ -2,7 +2,7 @@
 
 **Differentiable pure-JAX halo-model cosmology for 3D $P_{XY}(k, z)$, projected Limber $C_{XY}(\ell)$, Fisher forecasts, and HMC/NUTS inference.**
 
-`galCIB` computes galaxy, Cosmic Infrared Background (CIB), magnification-bias ($\mu$), and CMB lensing ($\kappa$) auto- and cross-power spectra in pure, vectorized, `float64` JAX. Built on a direct CAMB backend (zero Colossus dependency) with a generalized `Tracer` abstraction and self-describing `ModelRegistry`, it is designed for gradient-based inference (`jax.jacfwd`, `jax.hessian`, BlackJAX, NumPyro) and clean extensibility toward continuous gas-profile tracers such as tSZ and kSZ (`galhalo`).
+`galCIB` computes galaxy, Cosmic Infrared Background (CIB), magnification-bias ($\mu$), and CMB lensing ($\kappa$) auto- and cross-power spectra in pure, vectorized, `float64` JAX. Built on a direct CAMB backend with a generalized `Tracer` abstraction, it is designed for gradient-based inference.
 
 ---
 
