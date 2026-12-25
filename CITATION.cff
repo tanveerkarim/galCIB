@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+title: "galCIB"
+message: "If you use galCIB in your research, please cite it using the metadata from this file."
+type: software
+version: "1.0.0b1"
+date-released: "2026-12-25"
+repository-code: "https://github.com/tanveerkarim/galCIB"
+authors:
+  - family-names: "Karim"
+    given-names: "Tanveer"
+    email: "tanveer.karim@utoronto.ca"
+    affiliation: "University of Toronto"
+keywords:
+  - cosmology
+  - astrophysics
+  - halo-model
+  - cosmic-infrared-background
+  - jax
