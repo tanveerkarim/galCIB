@@ -34,6 +34,7 @@ class TracerHaloKernel:
 
     Attributes:
         kind: Static kernel kind, one of:
+
             - ``"discrete"``: central/satellite split (Galaxy, CIB).
             - ``"continuous"``: single continuous Fourier halo profile
               (halo-model matter, future tSZ/kSZ).

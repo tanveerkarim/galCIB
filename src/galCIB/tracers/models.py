@@ -72,7 +72,7 @@ enable_x64()
 VALID_MATTER_MODELS: tuple[str, ...] = ("halo_model", "halofit")
 
 # Planck HFI CIB color corrections in the nu * I_nu = const convention.
-# Provenance: Maniyar+2021 (A&A 645, A40, p. 9 para 1); legacy analysis/pipeline.py:102-110.
+# Provenance: Maniyar+2021 (A&A 645, A40, p. 9 para 1); pre-JAX analysis/pipeline.py:102-110.
 PLANCK_CIB_COLOR_CORRECTIONS: dict[float, float] = {
     100.0: 1.076,
     143.0: 1.017,

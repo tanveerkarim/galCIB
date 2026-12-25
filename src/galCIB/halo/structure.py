@@ -43,7 +43,7 @@ unphysical hybrid:
   ``R_{Delta,c,com} = (1 + z) R_{Delta,c,phys}`` matching comoving wavenumber
   ``grid.k`` (Asgari, Mead & Heymans 2023, arXiv:2303.08752 §§3.1, 3.5;
   Cooray & Sheth 2002, astro-ph/0206508).
-- ``"legacy_dopplercib"``: Reproduces legacy :class:`SatProfile` and
+- ``"legacy_dopplercib"``: Reproduces pre-JAX ``SatProfile`` and
   ``DopplerCIB`` (commit ``5ebdf04``, ``hmf_unfw_bias.py`` lines 41-49, 73-83,
   282-332) for Phase-1 regression parity: evaluates DK15 ``nu`` at physical
   ``R_{Delta,c,phys}`` and omits the ``(1 + z)`` comoving factor on
@@ -247,6 +247,7 @@ def tophat_window(rk: ArrayLike) -> Array:
     """Fourier transform of the 3D spherical top-hat window function ``W(rk)``.
 
     Evaluates ``W(x) = 3 (sin x - x cos x) / x^3`` using:
+
     - a 13-term Horner Taylor expansion for ``|x| < 1.0``,
     - factored ``3 / x^2 * (sin(x) / x - cos(x))`` for ``1.0 <= |x| < 1e150``
       (preventing premature ``x^3`` overflow at ``|x| >= 5.64e102``), and
@@ -288,6 +289,7 @@ def dln_tophat_window_dlnx(rk: ArrayLike) -> Array:
 
     Evaluates ``x W'(x) = 3 [sin(x) / x - W(x)] = (3 / x) [(1 - 3 / x^2) sin(x) + (3 / x) cos(x)]``
     using:
+
     - a 13-term Horner Taylor expansion ``x^2 * sum c_m x^(2m)`` for ``|x| < 1.0``,
     - overflow-safe factored trig for ``1.0 <= |x| < 1e150``, and
     - exact asymptotic ``0.0`` (with finite zero derivatives) for
@@ -367,7 +369,7 @@ def r_delta(
             matching comoving wavenumber ``grid.k``), multiplies by ``(1 + z)``
             to return **comoving** radius ``R_{Delta,c,com}``. If ``False``,
             returns **physical (proper)** radius ``R_{Delta,c,phys}`` (matching
-            legacy :class:`SatProfile` and ``DopplerCIB``
+            pre-JAX ``SatProfile`` and ``DopplerCIB``
             ``hmf_unfw_bias.py:41-49``).
 
     Returns:
@@ -841,9 +843,10 @@ def diemer_kravtsov_concentration(
 
     .. note::
         **Peak-height convention (``nu_def``):**
+
         - ``nu_def="lagrangian"`` (default): Canonical Diemer & Kravtsov (2015)
           definition using Lagrangian peak height ``nu = delta_c / sigma(R_L, z)``.
-        - ``nu_def="r_delta"``: Legacy :class:`SatProfile` / ``DopplerCIB``
+        - ``nu_def="r_delta"``: Pre-JAX ``SatProfile`` / ``DopplerCIB``
           (``hmf_unfw_bias.py:73-83, 282-306``) convention evaluating ``nu`` at
           **physical** ``R_{Delta,c,phys}``, which overestimates ``c(M, z)`` by
           up to ~3.1x (emits a ``UserWarning``; see
@@ -873,8 +876,8 @@ def diemer_kravtsov_concentration(
         use_mean: If ``True``, use DK15 mean relation; if ``False`` (default),
             use DK15 median relation.
         nu_def: Peak-height radius convention: ``"lagrangian"`` (default,
-            canonical arXiv:1407.4730) or ``"r_delta"`` (legacy ``DopplerCIB``
-            / :class:`SatProfile` parity).
+            canonical arXiv:1407.4730) or ``"r_delta"`` (``DopplerCIB``
+            / pre-JAX ``SatProfile`` parity).
         nu: Optional precomputed Lagrangian peak height ``nu(M_h, z)`` of shape
             ``(NMh, Nz)`` used when ``nu_def="lagrangian"`` to avoid
             recomputing :func:`sigma_R`.
@@ -954,7 +957,7 @@ def tinker10_bias(
 ) -> Array:
     """Compute Tinker et al. (2010) large-scale halo bias ``b(nu)``.
 
-    Matches :meth:`SatProfile._compute_bnu` and Tinker+2010 Eq. 6 & Table 2
+    Matches pre-JAX ``SatProfile._compute_bnu`` and Tinker+2010 Eq. 6 & Table 2
     (``200m`` default). Uses the overflow-free identity
     ``nu^a / (nu^a + delta_c^a) = sigmoid(a * ln(nu / delta_c))`` and guards
     ``log10(delta) == 0`` for clean autodiff across extreme regimes.
@@ -1085,8 +1088,8 @@ class HaloStructure:
     and ``b_h`` are all harmonized on the same spherical-overdensity definition
     :attr:`mass_def` (default ``"200m"``, matching Tinker+2008 HMF and
     Tinker+2010 bias). Under ``halo_convention="legacy_dopplercib"``, ``r_delta``
-    and DK15 ``c_200c`` remain on proper ``R_{Delta,c,phys}`` for legacy
-    :class:`SatProfile` / ``DopplerCIB`` parity.
+    and DK15 ``c_200c`` remain on proper ``R_{Delta,c,phys}`` for pre-JAX
+    ``SatProfile`` / ``DopplerCIB`` parity.
 
     Attributes:
         r_delta: Overdensity radius ``R_{mass_def}(M_h, z)``, shape ``(NMh, Nz)``
@@ -1319,10 +1322,11 @@ def compute_halo_structure(
         use_mean_concentration: Use DK15 mean relation if ``True``, median if
             ``False`` (default).
         halo_convention: Coupled concentration + radius convention:
+
             - ``"canonical"`` (default): Lagrangian ``nu(R_L)`` in DK15
               (arXiv:1407.4730), comoving ``R_{mdef}``, and exact HK03
               ``c_{200c} -> c_{mdef}`` conversion.
-            - ``"legacy_dopplercib"``: Legacy :class:`SatProfile` / ``DopplerCIB``
+            - ``"legacy_dopplercib"``: Pre-JAX ``SatProfile`` / ``DopplerCIB``
               (commit ``5ebdf04``, ``hmf_unfw_bias.py``) parity using Eulerian
               ``nu(R_{200c,phys})`` and physical ``r_delta`` (emits a
               ``UserWarning``; see ``docs/LEGACY_PHYSICS_LEDGER.md``).
@@ -1383,7 +1387,7 @@ def compute_halo_structure(
         )
         warnings.warn(
             "Using halo_convention='legacy_dopplercib' (Eulerian nu(R_200c_phys) "
-            "in DK15 and physical r_delta/r_s without (1+z), matching legacy "
+            "in DK15 and physical r_delta/r_s without (1+z), matching pre-JAX "
             "SatProfile / DopplerCIB commit 5ebdf04). This shrinks r_s by ~5x at "
             "z=1 and is intended strictly for legacy regression parity; use "
             "halo_convention='canonical' for science runs (see "

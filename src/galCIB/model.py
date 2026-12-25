@@ -9,6 +9,7 @@ with zero NaMaster, mask, likelihood, or hardcoded-path dependencies.
 Conventions
 -----------
 Defaults match the locked canonical contract in ``docs/LEGACY_PHYSICS_LEDGER.md``:
+
 - ``use_little_h=False`` (``cMpc``, ``cMpc^-1``, ``Msun``) via :class:`CosmologyGrid`
 - Massive neutrinos active (``use_cb=True`` for halo collapse; total matter for
   lensing/magnification)

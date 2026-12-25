@@ -1,6 +1,6 @@
 """Pure-JAX Galaxy Halo Occupation Distribution (HOD) models and observables.
 
-Decoupled from survey geometry and legacy NumPy ``galCIB.galaxy``:
+Pure-JAX galaxy HOD models and observables, decoupled from survey geometry:
 
 - Pure theoretical HOD models (:class:`HODObject`, :class:`HODOccupation`,
   :data:`HOD_REGISTRY`, :func:`evaluate_hod`, :func:`ncen_mhmq`,

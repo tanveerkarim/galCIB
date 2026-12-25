@@ -19,3 +19,6 @@ __pycache__/
 CLAUDE.md
 GEMINI.md
 TODO.md
+
+# Sphinx docs build artifacts
+docs/_build/

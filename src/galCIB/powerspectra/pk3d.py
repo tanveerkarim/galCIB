@@ -37,7 +37,7 @@ Conventions
   ``S^{g nu}``; same-subhalo satellite overlap remains inside the
   profile-weighted ``ss`` term). Pass ``include_cross_cen_cen=True`` (with
   ``hmalpha=1.0, one_halo_damping=False``) to reproduce ``DopplerCIB`` Eq. A13
-  / legacy ``PkBuilder``.
+  / pre-JAX ``PkBuilder``.
 - Transition smoothing & low-``k`` 1-halo damping: defaults to
   ``DEFAULT_HMALPHA = 0.7`` (Yan+2023 / HMCode convention matching Halofit,
   emitting a ``UserWarning`` when ``hmalpha=None``) **together with**
@@ -52,7 +52,7 @@ Conventions
   ELG/CIB setups. Note that Yan et al. (2023, arXiv:2310.10848) did not
   include this low-``k`` damping term. Pass
   ``hmalpha=1.0, one_halo_damping=False`` for plain undamped ``P_1h + P_2h``
-  (DopplerCIB / legacy ``PkBuilder``).
+  (``DopplerCIB`` / pre-JAX ``PkBuilder``).
 - Same-structure requirement: callers must pass the **same**
   :class:`HaloStructure` used to construct continuous ``halo_model`` tracers
   (whose unresolved low-mass counterterm ``i2h_counterterm`` depends on
@@ -149,7 +149,7 @@ def _resolve_hmalpha(
                     "(Yan+2023 / HMCode convention matching Halofit) with Mead+2021 Sec. 4.3 "
                     "low-k 1-halo damping (one_halo_damping=True, arXiv:2009.01858). Pass "
                     "hmalpha=1.0, one_halo_damping=False explicitly for plain undamped "
-                    "P_1h + P_2h (DopplerCIB / legacy PkBuilder parity) or "
+                    "P_1h + P_2h (DopplerCIB parity) or "
                     f"hmalpha={DEFAULT_HMALPHA} explicitly to silence."
                 )
             else:
@@ -801,7 +801,7 @@ def one_halo_power_spectrum(
         ``cen-cen`` zero-lag term (central same-galaxy overlap is absorbed into
         the free cross shot noise ``S^{g nu}``; same-subhalo satellite overlap
         remains inside the profile-weighted ``ss`` term). Pass
-        ``include_cross_cen_cen=True`` for ``DopplerCIB`` Eq. A13 / legacy
+        ``include_cross_cen_cen=True`` for ``DopplerCIB`` Eq. A13 / pre-JAX
         ``PkBuilder`` parity.
 
     Output shape:
@@ -974,7 +974,7 @@ def power_spectrum_3d(
         Yan et al. (2023, ``arXiv:2310.10848``) did not include the Mead+2021
         §4.3 (``arXiv:2009.01858``) low-``k`` 1-halo damping term. Pass
         ``hmalpha=1.0, one_halo_damping=False, include_cross_cen_cen=True`` for
-        exact ``DopplerCIB`` Eq. A13 / legacy ``PkBuilder`` parity. When
+        exact ``DopplerCIB`` Eq. A13 / pre-JAX ``PkBuilder`` parity. When
         wrapping ``power_spectrum_3d`` with ``jax.jit(..., static_argnames=...)``
         and passing ``bool`` ``one_halo_damping``, include ``"one_halo_damping"``
         in ``static_argnames`` (traced boolean arrays raise ``TypeError``).

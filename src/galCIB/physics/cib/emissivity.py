@@ -71,7 +71,7 @@ from .sfr import (
 
 # Kennicutt (1998) Chabrier-IMF conversion factor K_C = SFR / L_IR [Msun yr^-1 Lsun^-1].
 # Provenance: Maniyar+2021 (A&A 645, A40) Eq. 2; Yan+2023 Eq. 2.43; DopplerCIB;
-# legacy src/galCIB/cib/cibmodel.py:48.
+# pre-JAX src/galCIB/cib/cibmodel.py:48.
 KENNICUTT_K: float = 1e-10
 
 _LN10: float = math.log(10.0)
@@ -937,6 +937,7 @@ def evaluate_cib_emissivity(
         sfr_params: Optional named SFR parameter mapping (uses defaults if ``None``).
         sed_params: Optional named SED parameter mapping (uses defaults if ``None``).
         ncen_ir: Optional swappable central IR HOD:
+
             - ``None`` (default): ``1.0`` everywhere (M21 / ``DopplerCIB``).
             - ``str``: registered model name in ``ncen_ir_registry``
               (``"Zheng05"``, ``"DESI-ELG"``, ``"GHOD"``, or custom registered

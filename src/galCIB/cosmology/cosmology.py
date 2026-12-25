@@ -461,9 +461,9 @@ class Cosmology:
                 f"HMF, sigma(R), peak height nu, dlnpk_dlnk, and pure-JAX "
                 f"galCIB.halo Tinker+2010 halo bias b_h are defined with "
                 f"respect to CDM+baryons (b_cb w.r.t. P_cb, per Castorina+2014 "
-                f"/ Costanzi+2013; upcoming pure-JAX galCIB.pk pairs b_cb with "
-                f"pk_cb_grid, whereas legacy NumPy SatProfile/PkBuilder still "
-                f"read total-matter pk_grid and mean_density0).",
+                f"/ Costanzi+2013; galCIB.powerspectra pairs b_cb with "
+                f"pk_cb_grid for CDM+baryon tracers and uses total-matter "
+                f"pk_grid / pk_nl_grid for lensing/magnification tracers).",
                 UserWarning,
                 stacklevel=2,
             )
@@ -478,7 +478,7 @@ class Cosmology:
         )
 
     def _generate_mesh_grid(self, use_mesh_grid: bool = True) -> None:
-        """Build 3D ``(k, Mh, z)`` meshgrids for legacy NumPy modules."""
+        """Build 3D ``(k, Mh, z)`` coordinate meshgrids on the Cosmology instance."""
         self.k_grid, self.Mh_grid, self.z_grid = np.meshgrid(
             self.k, self.Mh, self.z, indexing="ij"
         )

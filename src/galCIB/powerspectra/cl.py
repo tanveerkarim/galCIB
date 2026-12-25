@@ -338,7 +338,7 @@ class AngularPowerSpectrum:
 def symmetric_matrix_from_triu(vec: ArrayLike, n: int) -> Array:
     """Unpack a 1D upper-triangle vector of length ``n * (n + 1) // 2`` to ``(n, n)``.
 
-    Uses row-major ``jnp.triu_indices(n)`` ordering, matching legacy
+    Uses row-major ``jnp.triu_indices(n)`` ordering, matching pre-JAX
     ``AnalysisModel`` / ``PkBuilder`` CIB frequency-pair ordering. Under
     ``jax.jit``, ``n`` must be static (``static_argnums=(1,)``).
     """
