@@ -1,3 +1,6 @@
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+
 from .cosmology import Cosmology, CosmologyGrid
 from .physics.galaxy import (
     HOD_REGISTRY,
@@ -212,4 +215,7 @@ __all__ = [
     "tracer_two_halo_integral",
 ]
 
-__version__ = "0.1.0"
+try:
+    __version__ = _pkg_version("galCIB")
+except PackageNotFoundError:
+    __version__ = "1.0.0b1"

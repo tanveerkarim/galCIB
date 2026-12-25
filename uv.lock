@@ -868,7 +868,7 @@ wheels = [
 
 [[package]]
 name = "galcib"
-version = "0.1.0"
+version = "1.0.0b1"
 source = { editable = "." }
 dependencies = [
     { name = "astropy", version = "6.1.7", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -899,6 +899,9 @@ docs = [
     { name = "sphinx", version = "9.2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
     { name = "sphinx-copybutton" },
 ]
+plot = [
+    { name = "matplotlib" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -917,6 +920,7 @@ requires-dist = [
     { name = "furo", marker = "extra == 'docs'", specifier = ">=2024.8.6" },
     { name = "jax", specifier = ">=0.6.2" },
     { name = "jax", extras = ["cuda12"], marker = "extra == 'cuda12'", specifier = ">=0.6.2" },
+    { name = "matplotlib", marker = "extra == 'plot'", specifier = ">=3.10.6" },
     { name = "myst-nb", marker = "extra == 'docs'", specifier = ">=1.1.0" },
     { name = "numpy", specifier = ">=2.2.6" },
     { name = "pyyaml", specifier = ">=6.0.2" },
@@ -924,7 +928,7 @@ requires-dist = [
     { name = "sphinx", marker = "extra == 'docs'", specifier = ">=7.4.0" },
     { name = "sphinx-copybutton", marker = "extra == 'docs'", specifier = ">=0.5.2" },
 ]
-provides-extras = ["cuda12", "docs"]
+provides-extras = ["cuda12", "plot", "docs"]
 
 [package.metadata.requires-dev]
 dev = [
