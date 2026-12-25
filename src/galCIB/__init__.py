@@ -63,6 +63,7 @@ from .inference import (
     whiten,
 )
 from .numerics import enable_x64
+from .plotting import plot_cls, plot_fisher_ellipse, plot_profiles, plot_windows
 from .params import ModelRegistry, ModelSpec, ParamSpec, load_config, save_config
 from .halo import (
     HALO_PROFILE_REGISTRY,
@@ -165,6 +166,10 @@ __all__ = [
     "project_bandpowers",
     "whiten",
     "enable_x64",
+    "plot_windows",
+    "plot_cls",
+    "plot_profiles",
+    "plot_fisher_ellipse",
     "ParamSpec",
     "ModelSpec",
     "ModelRegistry",
