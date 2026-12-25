@@ -1,5 +1,11 @@
 # galCIB
 
+[![Tests](https://github.com/tanveerkarim/galCIB/actions/workflows/test.yml/badge.svg)](https://github.com/tanveerkarim/galCIB/actions/workflows/test.yml)
+[![Build](https://github.com/tanveerkarim/galCIB/actions/workflows/build.yml/badge.svg)](https://github.com/tanveerkarim/galCIB/actions/workflows/build.yml)
+[![Lint](https://github.com/tanveerkarim/galCIB/actions/workflows/lint.yml/badge.svg)](https://github.com/tanveerkarim/galCIB/actions/workflows/lint.yml)
+![Python >=3.10](https://img.shields.io/badge/python-%3E%3D3.10-blue)
+[![Release](https://img.shields.io/github/v/release/tanveerkarim/galCIB?include_prereleases)](https://github.com/tanveerkarim/galCIB/releases)
+
 **Differentiable pure-JAX halo-model cosmology for 3D $P_{XY}(k, z)$, projected Limber $C_{XY}(\ell)$, Fisher forecasts, and HMC/NUTS inference.**
 
 `galCIB` computes galaxy, Cosmic Infrared Background (CIB), magnification-bias ($\mu$), and CMB lensing ($\kappa$) auto- and cross-power spectra in pure, vectorized, `float64` JAX. Built on a direct CAMB backend with a generalized `Tracer` abstraction, it is designed for gradient-based inference.
