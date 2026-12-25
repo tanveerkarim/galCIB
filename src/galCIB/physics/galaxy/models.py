@@ -50,7 +50,7 @@ inputs and returning ``NaN`` under ``jax.jit`` tracing), because negative
 ``M -> M_0^+`` that degrades fixed-grid Simpson quadrature and flips the sign
 of fixed-grid ``jax.grad`` w.r.t. ``log10M0``. Passing
 ``allow_negative_alpha=True`` emits a ``UserWarning`` and permits
-``-1.0 < alpha_sat < 0.0`` for legacy ``test_end_to_end.py`` (``-0.1983``) and
+``-1.0 < alpha_sat < 0.0`` for pinned pre-JAX legacy parity vectors (``-0.1983``) and
 Rocher+2023 Table 2 (``-0.26`` / ``-0.31``) parity while still forbidding the
 non-integrable ``alpha_sat <= -1.0`` regime.
 
@@ -364,7 +364,7 @@ def nsat_elg(
             ``alpha_sat >= 0.0`` by default, or ``alpha_sat > -1.0`` when
             ``allow_negative_alpha=True``.
         allow_negative_alpha: Opt-in boolean allowing ``-1.0 < alpha_sat < 0``
-            for legacy ``test_end_to_end.py`` / Rocher+2023 Table 2 parity
+            for pinned pre-JAX legacy parity vectors / Rocher+2023 Table 2 parity
             (default ``False``). Emits a ``UserWarning`` when ``True`` because
             negative ``alpha_sat`` creates an integrable ``(M - M_0)^alpha``
             singularity that degrades fixed-grid Simpson quadrature and flips
@@ -627,7 +627,7 @@ def nsat_zheng05(
        :meth:`HODObject.evaluate` multiplies ``ncen * nsat_cond`` automatically
        (passing ``ncen`` inside ``nsat_fn`` would double-multiply ``N_cen``).
 
-    Fixes the legacy ``default_models.Nsat_Z05`` bug where ``np.heaviside``
+    Avoids the naive ``np.heaviside`` negative-base fractional power bug that
     produced ``NaN`` for all ``M < M_0`` (non-integer ``alpha_sat``) and
     evaluated ``heaviside(0, 1) = 1`` at ``M == M_0``.
 

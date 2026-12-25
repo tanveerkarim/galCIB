@@ -474,6 +474,7 @@ class CosmologyGrid:
         immutability and re-validating shapes and positivity constraints.
 
         Automatic derived-field resyncing (when not explicitly overridden):
+
         - ``Mh`` -> recomputes ``log10Mh`` and ``w_log10Mh``.
         - ``z`` -> recomputes ``w_z``; ``k`` -> recomputes ``w_lnk``.
         - ``Hz``, ``c_km_s``, ``use_little_h``, or ``H0`` (when

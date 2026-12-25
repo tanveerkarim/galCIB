@@ -1,5 +1,7 @@
 # galCIB halo model — validation log
 
+> **Historical Record Note:** This document records the pre-JAX validation of `galCIB` against the reference implementation `DopplerCIB` and the Y23 paper (`arXiv:2310.10848`). Following the Phase-1 pure-JAX migration (M1–M5) and Pre-`v1.0.0` Unit 1 legacy cleanup, `galCIB` runs in **pure JAX** with a **direct CAMB** backend (zero Colossus dependency). For canonical post-migration physics conventions (units, massive neutrinos, `200m` harmonization, `hmalpha=0.7` + Mead+2021 §4.3 damping, Option B cross-1h, color-correction order), see [docs/LEGACY_PHYSICS_LEDGER.md](docs/LEGACY_PHYSICS_LEDGER.md).
+
 Running record of validating `src/galCIB/` against the reference implementation
 `../DopplerCIB` and against the Y23 paper (arXiv:2310.10848).
 
@@ -51,7 +53,7 @@ reference P(k) into `Cosmology.pk_grid`; that propagates consistently because
 
 **n(z):** DopplerCIB does **not** use `data_files/dndz_DESI_ELG.txt`.
 `Gal_halo.py:113` carries a live `#FIXME: temporary test` that reads
-`tmp/pz.npz` instead — that file is the shared n(z), and it is what §3b drives
+`test/reference/inputs/pz.npz` instead — that file is the shared n(z), and it is what §3b drives
 both codes with. (The commented-out lines just below it read `zrange` /
 `dndz.mean(axis=0)`, the structure of `data/gal/dndz_extended.p`; that was the
 n(z) behind the retracted 2024-08 comparison, not the current one.)
@@ -112,17 +114,17 @@ The shared grid is not a free choice; the shared files pin it:
 
 | file | shape | implies |
 |---|---|---|
-| `tmp/hmf.npy`, `tmp/bnu.npy` | (100, 20) | 100 masses, 20 redshifts |
-| `tmp/pz.npz['z']` | (20,) | `np.linspace(0.5, 1.5, 20)` |
+| `test/reference/inputs/hmf.npy`, `test/reference/inputs/bnu.npy` | (100, 20) | 100 masses, 20 redshifts |
+| `test/reference/inputs/pz.npz['z']` | (20,) | `np.linspace(0.5, 1.5, 20)` |
 
-and galCIB reproduces `tmp/hmf.npy` **bit-exactly** with `Mh = np.logspace(7, 15, 100)`
+and galCIB reproduces `test/reference/inputs/hmf.npy` **bit-exactly** with `Mh = np.logspace(7, 15, 100)`
 on that redshift grid, which pins the mass grid.
 
 Two variants are written, because DopplerCIB is internally inconsistent about
 which HMF the cross uses: `Gal_halo.py:18-19` injects the shared arrays, but
 `CIBxgal.__init__` calls `Cib_halo.__init__` *after* `ProfHODMore15.__init__`
 and `CIB_halo.py:51-55` overwrites both with its own. It turns out not to
-matter — DopplerCIB's own HMF equals `tmp/hmf.npy` to `1.000000`, and its bias
+matter — DopplerCIB's own HMF equals `test/reference/inputs/hmf.npy` to `1.000000`, and its bias
 to 0.15–0.35%, moving the 2-halo term by 0.16%.
 
 ### Result — galCIB / DopplerCIB
@@ -194,7 +196,7 @@ against the 2024-08 reference, attributed them to cached `hmf.npy` / `bnu.npy`
 differing from live colossus, and called the diff "blocked" on those files.
 **Both claims were wrong**, and the offsets themselves were an artifact.
 
-The files were never missing — they are in `./tmp/` (the earlier search only
+The files were never missing — they are now checked in under `test/reference/inputs/` (originally in `./tmp/`; the earlier search only
 looked for DopplerCIB's hardcoded `/Users/tkarim/...` paths). More importantly,
 the artifact chronology shows the old reference cannot have used the shared
 inputs at all:
@@ -356,19 +358,16 @@ the paper does, but because it carries no independent information here.
 
 ## 8. Reproducing
 
+In Pre-`v1.0.0` Unit 1, `test/reference/run_galxcib.py` was ported to pure JAX + direct CAMB (`preset="planck18_massless"`, zero Colossus), while the legacy NumPy scripts `run_cibauto.py`, `run_end2end.py`, and `run_tier1.py` were retired in favor of pinned parity vectors (`test/reference/legacy_parity_vectors.npz`) and the pure-JAX suite under `test/physics/`:
+
 ```bash
-python test/reference/gen_galxcib_reference.py   # re-run DopplerCIB -> reference
-python test/reference/run_galxcib.py             # gal x CIB diff, 1h/2h split
-python test/reference/run_cibauto.py             # CIB x CIB diff, 21 pairs
-python test/reference/run_end2end.py             # measured data -> model -> likelihood
-python -m pytest test/ -q                        # regression suite
+python test/reference/gen_galxcib_reference.py   # re-run DopplerCIB -> data/cl_galxcib_dopplercib_planck.npz
+python test/reference/run_galxcib.py             # pure-JAX gal x CIB diff, 1h/2h split
+python -m pytest test/ -q                        # regression & physics suite
 ```
 
 `test/reference/harness.py` holds the shared config: the DopplerCIB parameters
-(`CIB_halo.py:41-47`, `Gal_halo.py:29-69`), the reference loaders, and the P(k)
-injection. `test/reference/doppler_shim.py` is what lets DopplerCIB run
-unmodified — path redirection plus `np.trapz` / `intg.simps` aliases.
-
-`test/reference/run_tier1.py` is superseded by `run_galxcib.py`: it diffs
-against the retracted 2024-08 reference and is kept only to reproduce the
-retraction in §3b.
+(`CIB_halo.py:41-47`, `Gal_halo.py:29-69`), the reference loaders (reading
+`test/reference/inputs/{hmf.npy,bnu.npy,pz.npz}`), and the P(k) injection.
+`test/reference/doppler_shim.py` is what lets DopplerCIB run unmodified — path
+redirection plus `np.trapz` / `intg.simps` aliases.

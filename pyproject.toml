@@ -20,6 +20,12 @@ dependencies = [
 cuda12 = [
     "jax[cuda12]>=0.6.2",
 ]
+docs = [
+    "furo>=2024.8.6",
+    "myst-nb>=1.1.0",
+    "sphinx>=7.4.0",
+    "sphinx-copybutton>=0.5.2",
+]
 
 [build-system]
 requires = ["uv_build>=0.8.15,<0.9.0"]

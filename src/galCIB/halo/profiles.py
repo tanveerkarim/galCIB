@@ -6,8 +6,8 @@ Implements:
   exact ``Si``/``Ci`` middle branch, and large-``|q|`` auxiliary asymptotic
   expansion). Defaults to Rocher+2023 (arXiv:2306.06319 §7.5) fixed-``r_vir``
   scale-radius rescaling (``r_s -> r_s / lambda_NFW``, ``c -> lambda_NFW * c``),
-  with ``truncation_convention="legacy_fixed_c"`` available for legacy
-  :class:`SatProfile` parity.
+  with ``truncation_convention="legacy_fixed_c"`` available for pre-JAX
+  ``SatProfile`` / ``DopplerCIB`` parity.
 - :func:`u_exp`: Overflow- and cancellation-free Fourier transform of the
   exponential satellite profile. Defaults to Rocher+2023 Eq. 7.7 / Fig. 16
   1D radial shell distribution ``dN/dr ~ exp(-r / (tau * r_s))`` whose 3D
@@ -275,6 +275,7 @@ def u_nfw(
 
     .. note::
         **``lambda_NFW`` truncation convention (``truncation_convention``):**
+
         - ``"fixed_rvir"`` (default, canonical Rocher+2023 arXiv:2306.06319
           §7.5 p. 24): Squeezes ``r_s -> r_s / lambda_NFW`` while holding the
           halo truncation radius ``R_max = r_vir = c * r_s`` fixed, so the
@@ -282,13 +283,15 @@ def u_nfw(
           ``c_eff * q = k * r_vir`` is unchanged). See
           ``docs/HALO_PROFILE_DERIVATIONS.tex`` §3 for the full algebraic
           comparison against Rocher+2023 Fig. 16.
-        - ``"legacy_fixed_c"``: Legacy ``galCIB.satprofile`` convention holding
+        - ``"legacy_fixed_c"``: Pre-JAX ``SatProfile`` convention holding
           ``c_eff = c`` fixed under ``r_s -> r_s / lambda_NFW``, which shifts
           the truncation radius to ``R_max' = r_vir / lambda_NFW``. Used
-          strictly for legacy :class:`SatProfile` parity.
+          strictly for pre-JAX ``SatProfile`` parity.
+
         When ``lambda_NFW == 1.0``, both conventions are identical.
 
     Uses three smooth branches to avoid cancellation across all scales:
+
     - ``|c_eff * q| <= 0.5``: 7th-order even Taylor series in ``(c_eff * q)^2``
       with 32-point Gauss-Legendre moments (error ``< 1e-16`` in values and
       ``<= 4e-15`` in 1st–3rd derivatives).
@@ -312,7 +315,7 @@ def u_nfw(
         lambda_NFW: NFW scale-radius rescaling factor ``r_s -> r_s / lambda_NFW``
             [dimensionless], strictly positive (default ``1.0``).
         truncation_convention: ``"fixed_rvir"`` (default, Rocher+2023 §7.5) or
-            ``"legacy_fixed_c"`` (legacy :class:`SatProfile` parity).
+            ``"legacy_fixed_c"`` (pre-JAX ``SatProfile`` parity).
 
     Returns:
         Normalized Fourier profile ``u_NFW`` [dimensionless] with broadcast
@@ -417,7 +420,7 @@ def u_exp(
       reciprocal identity ``(pi/2)|u| - u * arctan(u)`` (``u = 1/x``) for
       ``|x| > 1``, ensuring full ``float64`` accuracy and finite 1st/2nd/3rd-
       order automatic derivatives up to ``|x| = 1.7e308`` and ``+/-inf``.
-    - ``exp_convention="legacy_density3d"`` (legacy ``galCIB.satprofile``
+    - ``exp_convention="legacy_density3d"`` (pre-JAX ``SatProfile``
       parity): 3D number density ``n(r) ~ exp(-r / r_0)`` (shell distribution
       ``dN/dr ~ r^2 exp(-r / r_0)``), whose normalized 3D Fourier transform is:
       ``u_exp(k) = [1 + x^2]^(-2)``.

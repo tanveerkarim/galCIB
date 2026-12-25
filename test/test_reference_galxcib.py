@@ -1,18 +1,26 @@
-"""
-Regression guard on the gal x CIB agreement with DopplerCIB.
+"""Regression guard on the pure-JAX gal x CIB agreement with DopplerCIB.
 
-THEORY_VALIDATION.md 3b closed this comparison at 0.27%, with the residual
-fully accounted for by colossus (Om0=0.31110) vs astropy (Om0=0.30966) entering
-the baryon accretion rate. The tolerances here are set just outside that: 1% on
-the normalisation, 0.1% on the flatness in ell and in frequency.
+Uses ``test/reference/run_galxcib.py`` (pure JAX + direct CAMB backend, zero
+Colossus) with ``preset="planck18_massless"`` (``Om0=0.31110``) against
+``DopplerCIB`` (Astropy ``Om0=0.30966``) on shared inputs in
+``test/reference/inputs/``.
+
+``THEORY_VALIDATION.md`` §3b closed this comparison at 0.27%, with the residual
+fully accounted for by ``Om0=0.31110`` vs ``0.30966`` entering the baryon
+accretion rate. Tolerances here are set just outside that: 1% on normalisation
+and 0.1% on flatness in ell and frequency.
 
 Flatness is the stricter and more informative assertion. A normalisation shift
 can come from a convention (and one does); an ell- or nu-dependent drift cannot,
 so it would mean the halo model itself had changed.
 
-Skipped when data/cl_galxcib_dopplercib_planck.npz is absent -- regenerate with
+Skipped when either ``data/cl_galxcib_dopplercib_planck.npz`` or
+``data/plin_unit_Mpc_DopplerCIB.p`` is absent -- regenerate the reference
+output with::
+
     python test/reference/gen_galxcib_reference.py
-which needs ../DopplerCIB checked out alongside this repo.
+
+which requires ``../DopplerCIB`` checked out alongside this repo.
 """
 
 import sys
