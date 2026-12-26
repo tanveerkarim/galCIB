@@ -44,6 +44,7 @@ docs = [
 
 [project.urls]
 Homepage = "https://github.com/tanveerkarim/galCIB"
+Documentation = "https://tanveerkarim.com/galCIB/"
 Repository = "https://github.com/tanveerkarim/galCIB"
 Issues = "https://github.com/tanveerkarim/galCIB/issues"
 

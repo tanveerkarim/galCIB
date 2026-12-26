@@ -68,6 +68,7 @@ copybutton_prompt_is_regexp = True
 # -- Options for HTML output -------------------------------------------------
 html_theme = "furo"
 html_title = "galCIB"
+html_baseurl = "https://tanveerkarim.com/galCIB/"
 html_theme_options = {
     "sidebar_hide_name": False,
 }
