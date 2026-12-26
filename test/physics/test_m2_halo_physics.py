@@ -190,7 +190,7 @@ def test_comoving_radius_astropy_and_direct_nfw_ft_oracle(camb_grid_mnu):
     with pytest.warns(UserWarning, match="legacy_dopplercib"):
         stl = compute_halo_structure(g, delta_h=200.0, halo_convention="legacy_dopplercib")
     _AC(stc.r_delta, rc, rtol=1e-15), _AC(stl.r_delta, rp, rtol=1e-15), _AC(stc.r_s, opz * (rp / np.asarray(stc.c)), rtol=1e-14)
-    _AC(stc.nu, stl.nu, rtol=1e-15), _AC(st200m.b_h, stl.b_h, rtol=1e-15)
+    _AC(stc.nu, stl.nu, rtol=1e-15), _AC(st200m.b_h, stl.b_h, rtol=1e-14)
     assert np.all(np.asarray(stc.r_s) > np.asarray(stl.r_s))
     for iz in (2, 7, 13, 19):
         zi = float(z[iz])

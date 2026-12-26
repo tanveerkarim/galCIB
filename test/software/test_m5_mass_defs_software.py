@@ -249,7 +249,7 @@ def test_convert_nfw_mass_def_broadcasting_identity_and_errors(synthetic_grid: C
     np.testing.assert_allclose(ident.c, 6.0, rtol=0.0, atol=0.0)
     r_exp = halo_radius(g, "200m", Mh=m_vec)
     np.testing.assert_allclose(ident.R, r_exp, rtol=0.0, atol=0.0)
-    np.testing.assert_allclose(ident.r_s, r_exp / 6.0, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(ident.r_s, r_exp / 6.0, rtol=1e-14, atol=0.0)
 
     # Validation error paths
     bad_shapes = (

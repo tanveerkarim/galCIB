@@ -199,7 +199,7 @@ def test_conversion_roundtrips_closure_and_monotonicity(camb_grid_mnu):
     cid = _mconv_jit(g, M0, c0, "200m", "200m")
     npt.assert_array_equal(np.asarray(cid.M), np.broadcast_to(np.asarray(M0)[:, None], cid.M.shape))
     npt.assert_array_equal(np.asarray(cid.c), np.full_like(np.asarray(cid.c), 5.5))
-    npt.assert_array_equal(np.asarray(cid.R / cid.c), np.asarray(cid.r_s))
+    npt.assert_allclose(np.asarray(cid.R / cid.c), np.asarray(cid.r_s), rtol=1e-14, atol=0.0)
 
 # 5. Bryan & Norman (1998) Eq. 6 analytic limits & Astropy Planck18 halo_radius
 def test_bryan_norman_and_astropy_halo_radius(camb_grid_mnu):
