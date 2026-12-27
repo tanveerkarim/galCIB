@@ -3,6 +3,7 @@
 [![Tests](https://github.com/tanveerkarim/galCIB/actions/workflows/test.yml/badge.svg)](https://github.com/tanveerkarim/galCIB/actions/workflows/test.yml)
 [![Build](https://github.com/tanveerkarim/galCIB/actions/workflows/build.yml/badge.svg)](https://github.com/tanveerkarim/galCIB/actions/workflows/build.yml)
 [![Lint](https://github.com/tanveerkarim/galCIB/actions/workflows/lint.yml/badge.svg)](https://github.com/tanveerkarim/galCIB/actions/workflows/lint.yml)
+[![Docs](https://github.com/tanveerkarim/galCIB/actions/workflows/docs.yml/badge.svg)](https://tanveerkarim.com/galCIB/)
 ![Python >=3.10](https://img.shields.io/badge/python-%3E%3D3.10-blue)
 [![Release](https://img.shields.io/github/v/release/tanveerkarim/galCIB?include_prereleases)](https://github.com/tanveerkarim/galCIB/releases)
 
